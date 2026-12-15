@@ -55,6 +55,56 @@ export default function ChatSimulatorPage() {
   const [latestDraft, setLatestDraft] = useState<DraftOrder | null>(null);
   const [memoryBriefing, setMemoryBriefing] = useState<string | null>(null);
   const [memoryWarning, setMemoryWarning] = useState<string | null>(null);
+  const [listening, setListening] = useState(false);
+
+  function startBengaliVoice() {
+    type SpeechWindow = Window & {
+      SpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        maxAlternatives: number;
+        onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: ((e: { error: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        maxAlternatives: number;
+        onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: ((e: { error: string }) => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+      };
+    };
+
+    const w = window as SpeechWindow;
+    const SpeechRec = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      setError("Voice input (Web Speech API) is not supported in this browser. Try Chrome or Edge.");
+      return;
+    }
+
+    setError(null);
+    setListening(true);
+    const rec = new SpeechRec();
+    rec.lang = "bn-IN";
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    rec.onresult = (event) => {
+      const transcript = event.results?.[0]?.[0]?.transcript?.trim();
+      if (transcript) {
+        setInput((prev) => (prev ? `${prev} ${transcript}` : transcript));
+      }
+    };
+    rec.onerror = (event) => {
+      setError(`Voice note error: ${event.error}`);
+      setListening(false);
+    };
+    rec.onend = () => setListening(false);
+    rec.start();
+  }
 
   const loadCustomers = useCallback(async () => {
     try {
@@ -335,6 +385,15 @@ export default function ChatSimulatorPage() {
                 disabled={!selectedCustomerId || sending}
                 className="flex-1 rounded-xl border border-stone-300 px-3.5 py-2 text-sm focus:border-emerald-600 focus:outline-none"
               />
+              <button
+                type="button"
+                onClick={startBengaliVoice}
+                disabled={!selectedCustomerId || sending || listening}
+                title="Speak Bengali voice note (bn-IN)"
+                className="rounded-xl border border-stone-300 bg-stone-50 px-3 py-2 text-xs font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50"
+              >
+                {listening ? "Listening (bn-IN)..." : "🎤 বাংলা"}
+              </button>
               <button
                 type="submit"
                 disabled={!selectedCustomerId || sending || !input.trim()}

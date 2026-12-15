@@ -62,3 +62,9 @@ All Geniffy SDK calls live in **one** module (`src/lib/memory.ts`), which expose
 2. **RETURN:** Restart `npm run dev` (or open a fresh incognito browser session) and return to `/chat`.
 3. **RETRIEVE:** Select **Rina** and send `"Same as last time"` (or `"Same as last week, plus 2 kg atta"`). Geniffy recalls Rina's memory via `briefing()` and SQLite supplies her last confirmed order.
 4. **CONTINUE:** Check `/owner` — the new draft is pre-filled with the **`Due ₹450`** badge flagged, and clicking **Draft reminder** produces an editable reminder with a **Copy Reminder** button.
+
+## Stretch Features
+
+- **Bengali Voice Notes (`bn-IN`):** On `/chat`, click **🎤 বাংলা** to dictate an order in Bengali via the browser Web Speech API (`SpeechRecognition` / `webkitSpeechRecognition` with `lang = "bn-IN"`).
+- **ESP32 + HX711 Smart Scale (`/api/scale`):** Hardware or the **"Simulate Scale"** card on `/owner` can `POST /api/scale` with `{ customer, item, kg }` to create a priced draft order for loose goods awaiting owner approval.
+

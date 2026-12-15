@@ -109,6 +109,46 @@ export default function OwnerDashboardPage() {
   const [memoryLoading, setMemoryLoading] = useState(false);
   const [reminderPanel, setReminderPanel] = useState<ReminderState | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [scaleCustomer, setScaleCustomer] = useState("Rina");
+  const [scaleItem, setScaleItem] = useState("Atta");
+  const [scaleKg, setScaleKg] = useState("2.5");
+
+  async function simulateScale() {
+    const kg = Number(scaleKg);
+    if (!Number.isFinite(kg) || kg <= 0) {
+      setBanner({ type: "err", text: "Enter a valid positive weight in kg." });
+      return;
+    }
+
+    setBusyKey("scale-sim");
+    setBanner(null);
+    try {
+      const res = await fetch("/api/scale", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          shopId: 1,
+          customer: scaleCustomer,
+          item: scaleItem,
+          kg,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBanner({ type: "err", text: data.error || "Scale simulation failed." });
+        return;
+      }
+      setBanner({
+        type: "ok",
+        text: `Scale reading recorded: ${kg} kg ${scaleItem} for ${data.customer.name} -> Draft #${data.draftOrder.id} (₹${data.draftOrder.total}).`,
+      });
+      await loadDashboard();
+    } catch {
+      setBanner({ type: "err", text: "Network error calling /api/scale." });
+    } finally {
+      setBusyKey(null);
+    }
+  }
 
   const loadDashboard = useCallback(async () => {
     setLoading(true);
@@ -830,6 +870,57 @@ export default function OwnerDashboardPage() {
             </div>
           </section>
         )}
+
+        {/* Smart Scale Simulator (ESP32 + HX711 stretch) */}
+        <section className="rounded-2xl border border-[#e7decb] bg-white p-5 shadow-xs">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-base font-bold text-stone-900">
+                Smart Scale Simulator (ESP32 + HX711)
+              </h2>
+              <p className="text-xs text-stone-500">
+                POSTs <code>{`{ customer, item, kg }`}</code> to <code>/api/scale</code> to draft
+                loose goods without hardware.
+              </p>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
+            <select
+              value={scaleCustomer}
+              onChange={(e) => setScaleCustomer(e.target.value)}
+              className="rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-sm"
+            >
+              {customers.map((c) => (
+                <option key={c.id} value={c.name}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+            <input
+              type="text"
+              value={scaleItem}
+              onChange={(e) => setScaleItem(e.target.value)}
+              placeholder="Loose item (e.g. Atta)"
+              className="rounded-lg border border-stone-300 px-3 py-1.5 text-sm"
+            />
+            <input
+              type="number"
+              step="0.1"
+              value={scaleKg}
+              onChange={(e) => setScaleKg(e.target.value)}
+              placeholder="Weight (kg)"
+              className="rounded-lg border border-stone-300 px-3 py-1.5 text-sm"
+            />
+            <button
+              type="button"
+              disabled={busyKey === "scale-sim"}
+              onClick={simulateScale}
+              className="rounded-lg bg-stone-900 px-4 py-1.5 text-sm font-semibold text-white hover:bg-stone-800 disabled:opacity-50"
+            >
+              {busyKey === "scale-sim" ? "Weighing..." : "Simulate Scale"}
+            </button>
+          </div>
+        </section>
 
         {/* (e) What do you remember? Panel */}
         {memoryPanel && (

@@ -977,7 +977,74 @@ export default function OwnerDashboardPage() {
           <h2 className="mb-3 text-lg font-bold text-[#292321]">
             Customer Khata, Geniffy Memory &amp; Reminders
           </h2>
-          <div className="overflow-x-auto">
+
+          {/* Mobile Responsive Cards */}
+          <div className="space-y-3 md:hidden">
+            {customers.map((c) => (
+              <div
+                key={c.id}
+                className="rounded-2xl border border-[#EAD9C7] bg-[#FFF8EF]/65 p-4"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-[#292321]">{c.name}</div>
+                    <div className="text-xs text-[#6E5F58]">
+                      {c.phone} · {c.language.toUpperCase()}
+                    </div>
+                  </div>
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 text-xs font-bold ${
+                      c.due > 0
+                        ? "bg-rose-100 text-[#8F251F]"
+                        : "bg-[#E3F1E8] text-[#47765A]"
+                    }`}
+                  >
+                    Due ₹{c.due}
+                  </span>
+                </div>
+
+                <div className="mt-2.5 grid grid-cols-2 gap-2 rounded-xl bg-white px-3 py-2 text-xs">
+                  <div>
+                    <span className="text-[#6E5F58]">Billed: </span>
+                    <span className="font-semibold text-[#292321]">₹{c.total_billed}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#6E5F58]">Paid: </span>
+                    <span className="font-semibold text-[#292321]">₹{c.total_paid}</span>
+                  </div>
+                </div>
+
+                <div className="mt-3 flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => openReminder(c.id)}
+                    className="rounded-full border border-[#D99A3D] bg-[#FFF4DC] px-3 py-1 text-xs font-semibold text-[#7A4F0B]"
+                  >
+                    Draft reminder
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => inspectMemory(c)}
+                    className="inline-flex items-center gap-1 rounded-full border border-[#47765A]/40 bg-[#E8F2EB] px-3 py-1 text-xs font-semibold text-[#2E5E42]"
+                  >
+                    <Brain className="h-3 w-3" />
+                    <span>Memory</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyKey === `forget-${c.id}`}
+                    onClick={() => handleForget(c.id, c.name)}
+                    className="rounded-full border border-rose-200 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800 disabled:opacity-50"
+                  >
+                    Forget
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {/* Desktop Table */}
+          <div className="hidden overflow-x-auto md:block">
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-[#EAD9C7] text-xs uppercase text-[#6E5F58]">

@@ -9,6 +9,7 @@ import {
   getCustomerById,
   getCustomerDue,
   getLastConfirmedOrder,
+  getLatestDraftOrder,
   priceItemsFromCatalog,
 } from "@/lib/db";
 import { parseCustomerOrderMessage } from "@/lib/llm";
@@ -35,11 +36,13 @@ export async function GET(req: NextRequest) {
   const messages = getChatHistory(customerId);
   const dueSummary = getCustomerDue(customerId);
   const lastConfirmedOrder = getLastConfirmedOrder(customerId);
+  const latestDraft = getLatestDraftOrder(customerId);
 
   return NextResponse.json({
     customer,
     due: dueSummary.due,
     lastConfirmedOrder,
+    latestDraft,
     messages,
   });
 }

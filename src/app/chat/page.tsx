@@ -54,6 +54,7 @@ const QUICK_REPLIES = [
   "Same as last time",
   "Same as last week, plus 2 kg atta",
   "২ কেজি চাল আর ১ লিটার সরষের তেল পাঠিয়ে দিন",
+  "আরও কিছু যোগ করি",
 ];
 
 function formatBubbleTime(createdAt: string): string {
@@ -113,6 +114,7 @@ export default function ChatSimulatorPage() {
         setMessages(data.messages || []);
         setDue(Number(data.due ?? 0));
         setLastOrderItems(data.lastConfirmedOrder?.items ?? []);
+        setLatestDraft(data.latestDraft ?? null);
       }
     } catch {
       setError("Could not load chat history.");
@@ -537,7 +539,7 @@ export default function ChatSimulatorPage() {
                   <Sparkles className="mx-auto h-8 w-8 text-[#D99A3D]" />
                   <p className="mt-2 text-sm font-semibold text-[#292321]">No active draft yet</p>
                   <p className="mt-1 text-xs leading-relaxed text-[#6E5F58]">
-                    Send an order message on the left (e.g. &ldquo;5 kg atta and 1 kg sugar
+                    Send an order message in the chat (e.g. &ldquo;5 kg atta and 1 kg sugar
                     please&rdquo;) to auto-build a SQL-priced draft here.
                   </p>
                 </div>

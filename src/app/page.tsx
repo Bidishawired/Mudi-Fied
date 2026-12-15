@@ -34,11 +34,11 @@ interface CatalogItem {
 }
 
 const CATEGORIES = [
-  { id: "rice", bn: "চাল ও আটা", en: "Rice & Atta", thumb: "Gobindobhog Rice", match: ["rice", "atta"] },
+  { id: "rice", bn: "চাল", en: "Rice & Atta", thumb: "Gobindobhog Rice", match: ["rice", "atta"] },
   { id: "dal", bn: "ডাল", en: "Pulses & Dal", thumb: "Masoor Dal", match: ["dal"] },
   { id: "oil", bn: "তেল", en: "Cooking Oil", thumb: "Mustard Oil", match: ["oil"] },
-  { id: "spice", bn: "মসলা ও চা", en: "Tea & Spices", thumb: "Darjeeling Tea", match: ["tea", "masala"] },
-  { id: "snack", bn: "চিনি ও নাস্তা", en: "Sugar & Snacks", thumb: "Sugar", match: ["sugar", "snack"] },
+  { id: "spice", bn: "মসলা", en: "Tea & Spices", thumb: "Darjeeling Tea", match: ["tea", "masala"] },
+  { id: "snack", bn: "নাস্তা", en: "Sugar & Snacks", thumb: "Sugar", match: ["sugar", "snack"] },
 ] as const;
 
 export default function CustomerStorefrontPage() {

@@ -837,6 +837,24 @@ export function getAllOrdersWithCustomers(shopId: number): OrderWithCustomerView
   }));
 }
 
+export function getLatestDraftOrder(customerId: number): (OrderRow & { items: OrderItem[] }) | null {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `
+      SELECT id, customer_id, items_json, total, status, deliver_on, created_at
+      FROM orders
+      WHERE customer_id = ? AND status = 'draft'
+      ORDER BY id DESC
+      LIMIT 1
+      `
+    )
+    .get(customerId) as OrderRow | undefined;
+
+  if (!row) return null;
+  return { ...row, items: parseOrderItems(row.items_json) };
+}
+
 export function getOwnerDashboardStats(
   shopId: number,
   todayISO: string
@@ -846,7 +864,6 @@ export function getOwnerDashboardStats(
   const customers = getShopCustomersWithDues(shopId);
   const deliveries = getTodayDeliveries(shopId, todayISO);
 
-  let todaySales = 0;
   let pendingCount = 0;
   let outForDeliveryCount = 0;
   let deliveredCount = 0;
@@ -855,22 +872,13 @@ export function getOwnerDashboardStats(
     if (ord.status === "draft") pendingCount += 1;
     if (ord.status === "confirmed") outForDeliveryCount += 1;
     if (ord.status === "delivered") deliveredCount += 1;
-
-    if (ord.status !== "draft") {
-      const orderDayRow = db
-        .prepare(`SELECT date(?, '+330 minutes') AS ist_day`)
-        .get(ord.created_at) as { ist_day: string } | undefined;
-      const orderDay = orderDayRow?.ist_day || ord.deliver_on;
-      if (orderDay === todayISO || ord.deliver_on === todayISO) {
-        todaySales += ord.total;
-      }
-    }
   }
 
   const pendingDues = customers.reduce((sum, c) => sum + (c.due > 0 ? c.due : 0), 0);
   const duesCustomerCount = customers.filter((c) => c.due > 0).length;
 
-  // Build 7-day sales overview ending at todayISO using SQLite date arithmetic
+  // Build 7-day sales overview ending at todayISO using SQLite IST date arithmetic
+  // Only confirmed and delivered orders count as completed sales (never drafts).
   const dailyRows = db
     .prepare(
       `
@@ -890,6 +898,8 @@ export function getOwnerDashboardStats(
   for (const r of dailyRows) {
     if (r.day) dailyMap.set(r.day, { sales: Number(r.sales ?? 0), orders: Number(r.orders ?? 0) });
   }
+
+  const todaySales = dailyMap.get(todayISO)?.sales ?? 0;
 
   const salesOverview: SalesOverviewPoint[] = [];
   for (let offset = -6; offset <= 0; offset += 1) {

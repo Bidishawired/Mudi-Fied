@@ -321,8 +321,56 @@ export default function OrderManagementPage() {
               No orders found for the current filter.
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm">
+            <>
+              {/* Mobile Responsive Cards */}
+              <div className="divide-y divide-[#F4E8DA] md:hidden">
+                {filteredOrders.map((order) => (
+                  <div key={order.id} className="space-y-3 p-4">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#FCEBDD] text-xs font-bold text-[#8F251F]">
+                          {order.customer_name.slice(0, 2).toUpperCase()}
+                        </div>
+                        <div>
+                          <div className="text-sm font-bold text-[#292321]">
+                            #{order.id} · {order.customer_name}
+                          </div>
+                          <div className="text-xs text-[#6E5F58]">
+                            {order.customer_phone} · {formatOrderTimestamp(order.created_at)}
+                          </div>
+                        </div>
+                      </div>
+                      <StatusBadge status={order.status} />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <div>
+                        <span className="text-base font-extrabold text-[#292321]">
+                          ₹{order.total}
+                        </span>
+                        {order.customer_due > 0 && (
+                          <span className="ml-2 text-xs font-semibold text-[#8F251F]">
+                            (Due ₹{order.customer_due})
+                          </span>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => openDetails(order)}
+                        className="inline-flex items-center gap-1 rounded-full border border-[#EAD9C7] bg-white px-3.5 py-1.5 text-xs font-semibold text-[#292321]"
+                      >
+                        <span>View</span>
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Desktop Table */}
+              <div className="hidden overflow-x-auto md:block">
+                <table className="w-full text-left text-sm">
                 <thead className="border-b border-[#EAD9C7] bg-[#FFF8EF] text-xs font-semibold uppercase tracking-wide text-[#6E5F58]">
                   <tr>
                     <th className="px-5 py-3.5">Order ID</th>
@@ -384,6 +432,7 @@ export default function OrderManagementPage() {
                 </tbody>
               </table>
             </div>
+            </>
           )}
         </section>
 

@@ -56,6 +56,11 @@ export default function ChatSimulatorPage() {
   const [memoryBriefing, setMemoryBriefing] = useState<string | null>(null);
   const [memoryWarning, setMemoryWarning] = useState<string | null>(null);
   const [listening, setListening] = useState(false);
+  const [mounted, setMounted] = useState(false);
+
+  useEffect(() => {
+    setMounted(true);
+  }, []);
 
   function startBengaliVoice() {
     type SpeechWindow = Window & {
@@ -186,6 +191,17 @@ export default function ChatSimulatorPage() {
   }
 
   const activeCustomer = customers.find((c) => c.id === selectedCustomerId);
+
+  if (!mounted) {
+    return (
+      <div className="min-h-screen bg-[#fbf8f1]">
+        <NavBar />
+        <main className="mx-auto max-w-4xl px-4 py-6 text-sm text-stone-500">
+          Loading WhatsApp Order Simulator...
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#fbf8f1]">

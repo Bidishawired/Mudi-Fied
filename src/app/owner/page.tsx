@@ -112,6 +112,11 @@ export default function OwnerDashboardPage() {
   const [scaleCustomer, setScaleCustomer] = useState("Rina");
   const [scaleItem, setScaleItem] = useState("Atta");
   const [scaleKg, setScaleKg] = useState("2.5");
+  const [mounted, setMounted] = useState(false);
+
+  useEffect(() => {
+    setMounted(true);
+  }, []);
 
   async function simulateScale() {
     const kg = Number(scaleKg);
@@ -381,6 +386,17 @@ export default function OwnerDashboardPage() {
   }
 
   const totalShopDues = customers.reduce((sum, c) => sum + Math.max(0, c.due), 0);
+
+  if (!mounted) {
+    return (
+      <div className="min-h-screen bg-[#fbf8f1]">
+        <NavBar />
+        <main className="mx-auto max-w-6xl px-4 py-6 text-sm text-stone-500">
+          Loading Owner Khata Dashboard...
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#fbf8f1]">

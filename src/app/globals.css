@@ -1,0 +1,15 @@
+@import "tailwindcss";
+
+:root {
+  --khata-bg: #fbf8f1;
+  --khata-ink: #1e1b18;
+  --khata-muted: #6b6257;
+  --khata-accent: #b45309;
+  --khata-border: #e7decb;
+}
+
+body {
+  background-color: var(--khata-bg);
+  color: var(--khata-ink);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}

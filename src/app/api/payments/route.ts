@@ -50,7 +50,7 @@ export async function POST(req: NextRequest) {
     const paymentMemRes = await remember(
       customer.shop_id,
       customer.id,
-      `paid ₹${amount}${orderId ? ` toward order #${orderId}` : ""}; remaining due is ₹${dueAfter}.`,
+      `paid ₹${amount}${orderId ? ` toward order #${orderId}` : ""} on ${dateLabel}.`,
       {
         date: todayISO,
         title: `${dateLabel} payment #${paymentId}`,

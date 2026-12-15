@@ -4,6 +4,7 @@ import { formatShortDateIST, getTodayIST } from "@/lib/date";
 import {
   confirmOrderInDb,
   getCustomerById,
+  getLatestCustomerMessage,
   getOrderById,
   priceItemsFromCatalog,
 } from "@/lib/db";
@@ -89,7 +90,8 @@ export async function POST(
     const todayISO = getTodayIST();
     const dateLabel = formatShortDateIST(todayISO);
     const itemsText = order.items.map((i) => `${i.qty} ${i.unit} ${i.name}`).join(" + ");
-    const msgSnippet = input.customerMessage ? ` Message: "${input.customerMessage}".` : "";
+    const customerMsg = input.customerMessage || getLatestCustomerMessage(customer.id);
+    const msgSnippet = customerMsg ? ` Customer said: "${customerMsg}".` : "";
     const orderOutcome =
       paidAmount > 0
         ? `ordered ${itemsText}, paid ₹${paidAmount} of ₹${order.total}, owes ₹${dueAfter} total.${msgSnippet}`

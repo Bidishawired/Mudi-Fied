@@ -759,3 +759,19 @@ export function getChatHistory(customerId: number, limit = 30): ChatMessageRow[]
     .all(customerId, limit)
     .reverse() as ChatMessageRow[];
 }
+
+export function getLatestCustomerMessage(customerId: number): string | null {
+  const db = getDb();
+  const row = db
+    .prepare(
+      `
+      SELECT content
+      FROM chat_messages
+      WHERE customer_id = ? AND role = 'customer'
+      ORDER BY id DESC
+      LIMIT 1
+      `
+    )
+    .get(customerId) as { content: string } | undefined;
+  return row?.content ?? null;
+}

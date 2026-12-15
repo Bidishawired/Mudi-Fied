@@ -775,3 +775,150 @@ export function getLatestCustomerMessage(customerId: number): string | null {
     .get(customerId) as { content: string } | undefined;
   return row?.content ?? null;
 }
+
+export interface OrderWithCustomerView extends OrderRow {
+  items: OrderItem[];
+  customer_name: string;
+  customer_phone: string;
+  customer_language: CustomerLanguage;
+  customer_due: number;
+}
+
+export interface SalesOverviewPoint {
+  date: string;
+  label: string;
+  sales: number;
+  orders: number;
+}
+
+export interface OwnerDashboardStats {
+  todaySales: number;
+  totalOrders: number;
+  pendingCount: number;
+  outForDeliveryCount: number;
+  deliveredCount: number;
+  pendingDues: number;
+  duesCustomerCount: number;
+  pendingDeliveries: number;
+  salesOverview: SalesOverviewPoint[];
+}
+
+export function getAllOrdersWithCustomers(shopId: number): OrderWithCustomerView[] {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `
+      SELECT
+        o.id, o.customer_id, o.items_json, o.total, o.status, o.deliver_on, o.created_at,
+        c.name AS customer_name, c.phone AS customer_phone, c.language AS customer_language
+      FROM orders o
+      JOIN customers c ON c.id = o.customer_id
+      WHERE c.shop_id = ?
+      ORDER BY o.id DESC
+      `
+    )
+    .all(shopId) as Array<
+    OrderRow & {
+      customer_name: string;
+      customer_phone: string;
+      customer_language: CustomerLanguage;
+    }
+  >;
+
+  const dueMap = new Map<number, number>();
+  for (const c of getShopCustomersWithDues(shopId)) {
+    dueMap.set(c.id, c.due);
+  }
+
+  return rows.map((row) => ({
+    ...row,
+    items: parseOrderItems(row.items_json),
+    customer_due: dueMap.get(row.customer_id) ?? 0,
+  }));
+}
+
+export function getOwnerDashboardStats(
+  shopId: number,
+  todayISO: string
+): OwnerDashboardStats {
+  const db = getDb();
+  const allOrders = getAllOrdersWithCustomers(shopId);
+  const customers = getShopCustomersWithDues(shopId);
+  const deliveries = getTodayDeliveries(shopId, todayISO);
+
+  let todaySales = 0;
+  let pendingCount = 0;
+  let outForDeliveryCount = 0;
+  let deliveredCount = 0;
+
+  for (const ord of allOrders) {
+    if (ord.status === "draft") pendingCount += 1;
+    if (ord.status === "confirmed") outForDeliveryCount += 1;
+    if (ord.status === "delivered") deliveredCount += 1;
+
+    if (ord.status !== "draft") {
+      const orderDayRow = db
+        .prepare(`SELECT date(?, '+330 minutes') AS ist_day`)
+        .get(ord.created_at) as { ist_day: string } | undefined;
+      const orderDay = orderDayRow?.ist_day || ord.deliver_on;
+      if (orderDay === todayISO || ord.deliver_on === todayISO) {
+        todaySales += ord.total;
+      }
+    }
+  }
+
+  const pendingDues = customers.reduce((sum, c) => sum + (c.due > 0 ? c.due : 0), 0);
+  const duesCustomerCount = customers.filter((c) => c.due > 0).length;
+
+  // Build 7-day sales overview ending at todayISO using SQLite date arithmetic
+  const dailyRows = db
+    .prepare(
+      `
+      SELECT
+        date(o.created_at, '+330 minutes') AS day,
+        ROUND(SUM(o.total), 2) AS sales,
+        COUNT(*) AS orders
+      FROM orders o
+      JOIN customers c ON c.id = o.customer_id
+      WHERE c.shop_id = ? AND o.status IN ('confirmed', 'delivered')
+      GROUP BY day
+      `
+    )
+    .all(shopId) as Array<{ day: string; sales: number; orders: number }>;
+
+  const dailyMap = new Map<string, { sales: number; orders: number }>();
+  for (const r of dailyRows) {
+    if (r.day) dailyMap.set(r.day, { sales: Number(r.sales ?? 0), orders: Number(r.orders ?? 0) });
+  }
+
+  const salesOverview: SalesOverviewPoint[] = [];
+  for (let offset = -6; offset <= 0; offset += 1) {
+    const dayRow = db
+      .prepare(`SELECT date(?, ?) AS d`)
+      .get(todayISO, `${offset} days`) as { d: string };
+    const dateStr = dayRow.d;
+    const weekdayLabel = new Intl.DateTimeFormat("en-IN", {
+      timeZone: "Asia/Kolkata",
+      weekday: "short",
+    }).format(new Date(`${dateStr}T12:00:00+05:30`));
+    const bucket = dailyMap.get(dateStr);
+    salesOverview.push({
+      date: dateStr,
+      label: weekdayLabel,
+      sales: bucket?.sales ?? 0,
+      orders: bucket?.orders ?? 0,
+    });
+  }
+
+  return {
+    todaySales: Math.round(todaySales * 100) / 100,
+    totalOrders: allOrders.length,
+    pendingCount,
+    outForDeliveryCount,
+    deliveredCount,
+    pendingDues: Math.round(pendingDues * 100) / 100,
+    duesCustomerCount,
+    pendingDeliveries: deliveries.length,
+    salesOverview,
+  };
+}

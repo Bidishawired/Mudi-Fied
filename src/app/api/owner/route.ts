@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getTodayIST } from "@/lib/date";
 import {
+  getAllOrdersWithCustomers,
   getCatalogItems,
   getDraftOrders,
+  getOwnerDashboardStats,
   getShopCustomersWithDues,
   getTodayCollections,
   getTodayDeliveries,
@@ -19,6 +21,8 @@ export async function GET(req: NextRequest) {
   return NextResponse.json({
     shopId,
     today,
+    stats: getOwnerDashboardStats(shopId, today),
+    allOrders: getAllOrdersWithCustomers(shopId),
     drafts: getDraftOrders(shopId),
     deliveries: getTodayDeliveries(shopId, today),
     collections: getTodayCollections(shopId, today),

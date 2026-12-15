@@ -66,7 +66,10 @@ export async function parseCustomerOrderMessage(params: {
 
   try {
     const ai = getGeminiClient();
-    const model = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite";
+    const preferredModel = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite";
+    const candidateModels = Array.from(
+      new Set([preferredModel, "gemini-3.5-flash", "gemini-3.1-flash-lite"])
+    );
 
     const systemInstruction = [
       "You are an order-intake parser for an Indian neighbourhood kirana / home-kitchen shop (Digital Khata).",
@@ -98,9 +101,10 @@ export async function parseCustomerOrderMessage(params: {
       "2. NEVER invent prices, money totals, or dues.",
       "3. If the customer asks for 'same as last time', 'same as last week', 'ager barer moto', or 'pichli baar jaisa' (optionally with additions/changes like '+ 2 kg atta'), copy items from <last_confirmed_order> (or usual items clearly stated in <memory> if <last_confirmed_order> is None) and apply the requested additions/changes.",
       "4. If the customer says 'same as last time' and NEITHER <last_confirmed_order> nor <memory> contains any past items, set needs_clarification=true, items=[], and ask ONE short clarifying question in the customer's language.",
-      "5. If any item quantity is missing or unclear, set needs_clarification=true, items=[], and ask ONE short clarifying question.",
-      "6. Set language to 'en', 'bn', or 'hinglish' matching the customer's message (defaulting to the customer's known language if unclear).",
-      "7. If needs_clarification is false, set question to an empty string \"\".",
+      "5. Map common generic staples (English, Bengali, or Hinglish—e.g. 'চাল'/'rice' -> 'Gobindobhog Rice', 'ডাল'/'dal' -> 'Masoor Dal', 'সরষের তেল'/'tel' -> 'Mustard Oil', 'আটা' -> 'Atta', 'চিনি' -> 'Sugar', 'চা' -> 'Darjeeling Tea') directly to the matching item in <catalog_units> when there is only one match in <catalog_units>. Do NOT ask for clarification when item + quantity are clear.",
+      "6. Only if an item or its quantity is genuinely missing/ambiguous (or the customer is just greeting/declining like 'na'/'hello'), set needs_clarification=true, items=[], and write ONE short helpful question in the customer's message language ('en', 'bn', or 'hinglish').",
+      "7. Set language to 'en', 'bn', or 'hinglish' matching the customer's message (defaulting to the customer's known language if unclear).",
+      "8. If needs_clarification is false, set question to an empty string \"\".",
     ].join("\n");
 
     const userPrompt = [
@@ -109,45 +113,67 @@ export async function parseCustomerOrderMessage(params: {
       `Customer message: ${params.message}`,
     ].join("\n");
 
-    const response = await ai.models.generateContent({
-      model,
-      contents: userPrompt,
-      config: {
-        systemInstruction,
-        temperature: 0.1,
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            items: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  name: { type: Type.STRING },
-                  qty: { type: Type.NUMBER },
-                  unit: { type: Type.STRING },
+    let response: Awaited<ReturnType<typeof ai.models.generateContent>> | undefined;
+    let usedModel = preferredModel;
+    let lastTransientErr: unknown;
+
+    for (const candidate of candidateModels) {
+      try {
+        usedModel = candidate;
+        response = await ai.models.generateContent({
+          model: candidate,
+          contents: userPrompt,
+          config: {
+            systemInstruction,
+            temperature: 0.1,
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                items: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      name: { type: Type.STRING },
+                      qty: { type: Type.NUMBER },
+                      unit: { type: Type.STRING },
+                    },
+                    required: ["name", "qty", "unit"],
+                  },
                 },
-                required: ["name", "qty", "unit"],
+                needs_clarification: { type: Type.BOOLEAN },
+                question: { type: Type.STRING },
+                language: {
+                  type: Type.STRING,
+                  enum: ["en", "bn", "hinglish"],
+                },
               },
-            },
-            needs_clarification: { type: Type.BOOLEAN },
-            question: { type: Type.STRING },
-            language: {
-              type: Type.STRING,
-              enum: ["en", "bn", "hinglish"],
+              required: ["items", "needs_clarification", "question", "language"],
             },
           },
-          required: ["items", "needs_clarification", "question", "language"],
-        },
-      },
-    });
+        });
+        break;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "";
+        if (/503|unavailable|high demand|429/i.test(msg)) {
+          lastTransientErr = err;
+          console.warn(`[Gemini] ${candidate} transient error, trying fallback...`);
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (!response) {
+      throw lastTransientErr ?? new Error("All Gemini models are temporarily unavailable.");
+    }
 
     const requestId = extractGeminiRequestId(
       response.sdkHttpResponse?.headers,
       response.responseId ?? correlationId
     );
-    console.info(`[Gemini] generateContent (${model}) ok (X-Request-ID: ${requestId})`);
+    console.info(`[Gemini] generateContent (${usedModel}) ok (X-Request-ID: ${requestId})`);
 
     const rawText = response.text?.trim();
     if (!rawText) {
@@ -185,6 +211,13 @@ export async function parseCustomerOrderMessage(params: {
         requestId: correlationId,
       };
     }
+    if (/503|unavailable|high demand/i.test(message)) {
+      return {
+        ok: false,
+        error: "Gemini is temporarily experiencing high demand (503). Please try sending the message again in a few seconds.",
+        requestId: correlationId,
+      };
+    }
     if (/quota|rate|429/i.test(message)) {
       return {
         ok: false,
@@ -194,7 +227,7 @@ export async function parseCustomerOrderMessage(params: {
     }
     return {
       ok: false,
-      error: `Could not parse order message right now: ${message}`,
+      error: "Could not parse order message right now. Please try again.",
       requestId: correlationId,
     };
   }

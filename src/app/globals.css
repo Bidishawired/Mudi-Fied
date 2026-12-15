@@ -1,15 +1,41 @@
 @import "tailwindcss";
 
+@import "tailwindcss";
+
 :root {
-  --khata-bg: #fbf8f1;
-  --khata-ink: #1e1b18;
-  --khata-muted: #6b6257;
-  --khata-accent: #b45309;
-  --khata-border: #e7decb;
+  --mudi-burgundy: #8f251f;
+  --mudi-burgundy-dark: #741c17;
+  --mudi-ivory: #fff8ef;
+  --mudi-cream: #fcebdd;
+  --mudi-green: #47765a;
+  --mudi-mustard: #d99a3d;
+  --mudi-ink: #292321;
+  --mudi-muted: #6e5f58;
+  --mudi-border: #ead9c7;
+}
+
+html {
+  scroll-behavior: smooth;
 }
 
 body {
-  background-color: var(--khata-bg);
-  color: var(--khata-ink);
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background-color: var(--mudi-ivory);
+  color: var(--mudi-ink);
+  font-family: var(--font-inter), var(--font-bengali), system-ui, -apple-system, BlinkMacSystemFont,
+    "Segoe UI", sans-serif;
+  overflow-x: hidden;
+}
+
+.mudi-pattern-bg {
+  background-color: #fff8ef;
+  background-image: radial-gradient(rgba(143, 37, 31, 0.05) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.mudi-chat-bg {
+  background-color: #fbf3e8;
+  background-image: radial-gradient(rgba(217, 154, 61, 0.14) 1.2px, transparent 1.2px),
+    radial-gradient(rgba(143, 37, 31, 0.06) 1px, transparent 1px);
+  background-size: 28px 28px;
+  background-position: 0 0, 14px 14px;
 }

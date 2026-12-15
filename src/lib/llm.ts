@@ -66,7 +66,7 @@ export async function parseCustomerOrderMessage(params: {
 
   try {
     const ai = getGeminiClient();
-    const model = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
+    const model = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite";
 
     const systemInstruction = [
       "You are an order-intake parser for an Indian neighbourhood kirana / home-kitchen shop (Digital Khata).",

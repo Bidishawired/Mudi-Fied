@@ -28,15 +28,17 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "Valid customerId is required." }, { status: 400 });
   }
 
-  const customer = getCustomerById(customerId);
+  const customer = await getCustomerById(customerId);
   if (!customer) {
     return NextResponse.json({ error: "Customer not found." }, { status: 404 });
   }
 
-  const messages = getChatHistory(customerId);
-  const dueSummary = getCustomerDue(customerId);
-  const lastConfirmedOrder = getLastConfirmedOrder(customerId);
-  const latestDraft = getLatestDraftOrder(customerId);
+  const [messages, dueSummary, lastConfirmedOrder, latestDraft] = await Promise.all([
+    getChatHistory(customerId),
+    getCustomerDue(customerId),
+    getLastConfirmedOrder(customerId),
+    getLatestDraftOrder(customerId),
+  ]);
 
   return NextResponse.json({
     customer,
@@ -59,13 +61,13 @@ export async function POST(req: NextRequest) {
     }
 
     const { shopId, customerId, message } = parsedBody.data;
-    const customer = getCustomerById(customerId);
+    const customer = await getCustomerById(customerId);
     if (!customer || customer.shop_id !== shopId) {
       return NextResponse.json({ error: "Customer not found in this shop." }, { status: 404 });
     }
 
     // 1. Save customer's message to chat log
-    appendChatMessage({
+    await appendChatMessage({
       shopId,
       customerId,
       role: "customer",
@@ -76,8 +78,8 @@ export async function POST(req: NextRequest) {
     const recallResult = await recall(shopId, customerId, message);
 
     // 3. Load last confirmed order + catalog units from SQLite
-    const lastOrder = getLastConfirmedOrder(customerId);
-    const catalogHints = getCatalogItems(shopId).map((c) => ({
+    const lastOrder = await getLastConfirmedOrder(customerId);
+    const catalogHints = (await getCatalogItems(shopId)).map((c) => ({
       name: c.name,
       unit: c.unit,
     }));
@@ -95,7 +97,7 @@ export async function POST(req: NextRequest) {
     if (!llmResult.ok || !llmResult.data) {
       const fallbackText =
         llmResult.error || "Sorry, I could not process that message right now. Please try again.";
-      appendChatMessage({
+      await appendChatMessage({
         shopId,
         customerId,
         role: "assistant",
@@ -119,7 +121,7 @@ export async function POST(req: NextRequest) {
       const question =
         parsedOrder.question.trim() ||
         "Could you please share the exact items and quantities you need?";
-      appendChatMessage({
+      await appendChatMessage({
         shopId,
         customerId,
         role: "assistant",
@@ -138,8 +140,8 @@ export async function POST(req: NextRequest) {
     }
 
     // 5. Compute prices & totals deterministically in SQLite/TypeScript
-    const priced = priceItemsFromCatalog(shopId, parsedOrder.items);
-    const draftOrder = createDraftOrder({
+    const priced = await priceItemsFromCatalog(shopId, parsedOrder.items);
+    const draftOrder = await createDraftOrder({
       customerId,
       items: priced.items,
       total: priced.total,
@@ -153,7 +155,7 @@ export async function POST(req: NextRequest) {
       ? `Draft #${draftOrder.id} created: ${summaryLine}. Sent to owner for pricing & confirmation.`
       : `Draft #${draftOrder.id} created: ${summaryLine} (Estimated ₹${draftOrder.total}). Waiting for owner approval.`;
 
-    appendChatMessage({
+    await appendChatMessage({
       shopId,
       customerId,
       role: "assistant",

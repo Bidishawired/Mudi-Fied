@@ -9,6 +9,6 @@ export async function GET(req: NextRequest) {
 
   return NextResponse.json({
     shopId,
-    catalog: getCatalogItems(shopId),
+    catalog: await getCatalogItems(shopId),
   });
 }

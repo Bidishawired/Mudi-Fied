@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import Database from "better-sqlite3";
+import { createClient, type Client, type InArgs, type ResultSet } from "@libsql/client/http";
 
 export type CustomerLanguage = "en" | "bn" | "hinglish";
 export type OrderStatus = "draft" | "confirmed" | "delivered";
@@ -104,102 +104,360 @@ export interface ChatMessageRow {
   created_at: string;
 }
 
+export interface OrderWithCustomerView extends OrderRow {
+  items: OrderItem[];
+  customer_name: string;
+  customer_phone: string;
+  customer_language: CustomerLanguage;
+  customer_due: number;
+}
+
+export interface SalesOverviewPoint {
+  date: string;
+  label: string;
+  sales: number;
+  orders: number;
+}
+
+export interface OwnerDashboardStats {
+  todaySales: number;
+  totalOrders: number;
+  pendingCount: number;
+  outForDeliveryCount: number;
+  deliveredCount: number;
+  pendingDues: number;
+  duesCustomerCount: number;
+  pendingDeliveries: number;
+  salesOverview: SalesOverviewPoint[];
+}
+
+type SqlArg = string | number | null;
+
+export interface DbExecutor {
+  queryAll<T>(sql: string, args?: SqlArg[]): Promise<T[]>;
+  queryOne<T>(sql: string, args?: SqlArg[]): Promise<T | undefined>;
+  run(sql: string, args?: SqlArg[]): Promise<{ lastInsertRowid: number; changes: number }>;
+  exec(sql: string): Promise<void>;
+}
+
+export interface DbDriver extends DbExecutor {
+  readonly mode: "turso" | "local";
+  withTransaction<R>(fn: (tx: DbExecutor) => Promise<R>): Promise<R>;
+}
+
+const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS schema_migrations (
+    id TEXT PRIMARY KEY,
+    applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`,
+  `CREATE TABLE IF NOT EXISTS customers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shop_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    language TEXT NOT NULL DEFAULT 'en' CHECK (language IN ('en', 'bn', 'hinglish'))
+  )`,
+  `CREATE TABLE IF NOT EXISTS orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+    items_json TEXT NOT NULL,
+    total REAL NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'confirmed', 'delivered')),
+    deliver_on TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`,
+  `CREATE TABLE IF NOT EXISTS payments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+    order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+    amount REAL NOT NULL CHECK (amount >= 0),
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`,
+  `CREATE TABLE IF NOT EXISTS promises (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('payment', 'delivery')),
+    due_date TEXT NOT NULL,
+    note TEXT NOT NULL,
+    done INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1))
+  )`,
+  `CREATE TABLE IF NOT EXISTS catalog_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shop_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    aliases_json TEXT NOT NULL DEFAULT '[]',
+    unit TEXT NOT NULL,
+    price_per_unit REAL NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS memory_refs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shop_id INTEGER NOT NULL,
+    customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+    space_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    memory_id INTEGER,
+    kind TEXT NOT NULL,
+    summary_text TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`,
+  `CREATE TABLE IF NOT EXISTS chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shop_id INTEGER NOT NULL,
+    customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('customer', 'assistant', 'system')),
+    content TEXT NOT NULL,
+    order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`,
+];
+
+const MIGRATIONS: Array<{ id: string; statements: string[] }> = [
+  {
+    id: "001_initial_khata_schema",
+    statements: SCHEMA_STATEMENTS.slice(1),
+  },
+];
+
 const globalForDb = globalThis as unknown as {
-  __khataDb?: Database.Database;
-  __khataDbPath?: string;
+  __khataDriver?: DbDriver;
+  __khataDriverKey?: string;
+  __khataInitPromise?: Promise<void>;
+  __khataInitKey?: string;
 };
 
 export function getDbPath(): string {
   return process.env.KHATA_DB_PATH || path.join(process.cwd(), "data", "khata.db");
 }
 
-function initSchema(db: Database.Database): void {
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA foreign_keys = ON;
-
-    CREATE TABLE IF NOT EXISTS customers (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      shop_id INTEGER NOT NULL,
-      name TEXT NOT NULL,
-      phone TEXT NOT NULL,
-      language TEXT NOT NULL DEFAULT 'en' CHECK (language IN ('en', 'bn', 'hinglish'))
-    );
-
-    CREATE TABLE IF NOT EXISTS orders (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
-      items_json TEXT NOT NULL,
-      total REAL NOT NULL DEFAULT 0,
-      status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'confirmed', 'delivered')),
-      deliver_on TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS payments (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
-      order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
-      amount REAL NOT NULL CHECK (amount >= 0),
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS promises (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
-      kind TEXT NOT NULL CHECK (kind IN ('payment', 'delivery')),
-      due_date TEXT NOT NULL,
-      note TEXT NOT NULL,
-      done INTEGER NOT NULL DEFAULT 0 CHECK (done IN (0, 1))
-    );
-
-    CREATE TABLE IF NOT EXISTS catalog_items (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      shop_id INTEGER NOT NULL,
-      name TEXT NOT NULL,
-      aliases_json TEXT NOT NULL DEFAULT '[]',
-      unit TEXT NOT NULL,
-      price_per_unit REAL NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS memory_refs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      shop_id INTEGER NOT NULL,
-      customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
-      space_id TEXT NOT NULL,
-      source_id TEXT NOT NULL,
-      memory_id INTEGER,
-      kind TEXT NOT NULL,
-      summary_text TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS chat_messages (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      shop_id INTEGER NOT NULL,
-      customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
-      role TEXT NOT NULL CHECK (role IN ('customer', 'assistant', 'system')),
-      content TEXT NOT NULL,
-      order_id INTEGER REFERENCES orders(id) ON DELETE SET NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-  `);
+function getDbConfigKey(): string {
+  const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
+  const explicitLocal = process.env.KHATA_DB_PATH?.trim();
+  if (explicitLocal) {
+    return `local:${explicitLocal}`;
+  }
+  if (tursoUrl) {
+    return `turso:${tursoUrl}`;
+  }
+  return `local:${getDbPath()}`;
 }
 
-export function getDb(): Database.Database {
-  const targetPath = getDbPath();
-  if (globalForDb.__khataDb && globalForDb.__khataDbPath === targetPath) {
-    return globalForDb.__khataDb;
+function mapLibsqlRows<T>(res: ResultSet): T[] {
+  return res.rows.map((row) => {
+    const out: Record<string, unknown> = {};
+    for (let i = 0; i < res.columns.length; i += 1) {
+      const col = res.columns[i];
+      const val = row[i];
+      out[col] = typeof val === "bigint" ? Number(val) : val;
+    }
+    return out as T;
+  });
+}
+
+function createTursoDriver(url: string, authToken?: string): DbDriver {
+  if (!authToken && (url.startsWith("libsql://") || url.startsWith("https://"))) {
+    throw new Error("TURSO_AUTH_TOKEN is required when TURSO_DATABASE_URL is configured.");
   }
 
+  const client: Client = createClient({
+    url,
+    authToken,
+  });
+
+  const executor: DbExecutor = {
+    async queryAll<T>(sql: string, args: SqlArg[] = []): Promise<T[]> {
+      const res = await client.execute({ sql, args: args as InArgs });
+      return mapLibsqlRows<T>(res);
+    },
+    async queryOne<T>(sql: string, args: SqlArg[] = []): Promise<T | undefined> {
+      const res = await client.execute({ sql, args: args as InArgs });
+      return mapLibsqlRows<T>(res)[0];
+    },
+    async run(sql: string, args: SqlArg[] = []) {
+      const res = await client.execute({ sql, args: args as InArgs });
+      return {
+        lastInsertRowid: res.lastInsertRowid !== undefined ? Number(res.lastInsertRowid) : 0,
+        changes: res.rowsAffected,
+      };
+    },
+    async exec(sql: string) {
+      await client.executeMultiple(sql);
+    },
+  };
+
+  return {
+    mode: "turso",
+    ...executor,
+    async withTransaction<R>(fn: (tx: DbExecutor) => Promise<R>): Promise<R> {
+      const tx = await client.transaction("write");
+      const txExec: DbExecutor = {
+        async queryAll<T>(sql: string, args: SqlArg[] = []): Promise<T[]> {
+          const res = await tx.execute({ sql, args: args as InArgs });
+          return mapLibsqlRows<T>(res);
+        },
+        async queryOne<T>(sql: string, args: SqlArg[] = []): Promise<T | undefined> {
+          const res = await tx.execute({ sql, args: args as InArgs });
+          return mapLibsqlRows<T>(res)[0];
+        },
+        async run(sql: string, args: SqlArg[] = []) {
+          const res = await tx.execute({ sql, args: args as InArgs });
+          return {
+            lastInsertRowid: res.lastInsertRowid !== undefined ? Number(res.lastInsertRowid) : 0,
+            changes: res.rowsAffected,
+          };
+        },
+        async exec(sql: string) {
+          for (const stmt of sql.split(";").map((s) => s.trim()).filter(Boolean)) {
+            await tx.execute(stmt);
+          }
+        },
+      };
+
+      try {
+        const result = await fn(txExec);
+        await tx.commit();
+        return result;
+      } catch (err) {
+        await tx.rollback();
+        throw err;
+      }
+    },
+  };
+}
+
+async function createLocalSqliteDriver(targetPath: string): Promise<DbDriver> {
+  const { default: Database } = await import("better-sqlite3");
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
   const db = new Database(targetPath);
-  initSchema(db);
+  db.pragma("journal_mode = WAL");
+  db.pragma("foreign_keys = ON");
 
-  globalForDb.__khataDb = db;
-  globalForDb.__khataDbPath = targetPath;
-  return db;
+  let txChain = Promise.resolve();
+
+  const executor: DbExecutor = {
+    async queryAll<T>(sql: string, args: SqlArg[] = []): Promise<T[]> {
+      return db.prepare(sql).all(...args) as T[];
+    },
+    async queryOne<T>(sql: string, args: SqlArg[] = []): Promise<T | undefined> {
+      return db.prepare(sql).get(...args) as T | undefined;
+    },
+    async run(sql: string, args: SqlArg[] = []) {
+      const info = db.prepare(sql).run(...args);
+      return {
+        lastInsertRowid: Number(info.lastInsertRowid),
+        changes: info.changes,
+      };
+    },
+    async exec(sql: string) {
+      db.exec(sql);
+    },
+  };
+
+  return {
+    mode: "local",
+    ...executor,
+    async withTransaction<R>(fn: (tx: DbExecutor) => Promise<R>): Promise<R> {
+      const runInsideLock = async (): Promise<R> => {
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          const res = await fn(executor);
+          db.exec("COMMIT");
+          return res;
+        } catch (err) {
+          db.exec("ROLLBACK");
+          throw err;
+        }
+      };
+
+      const next = txChain.then(runInsideLock, runInsideLock);
+      txChain = next.then(
+        () => undefined,
+        () => undefined
+      );
+      return next;
+    },
+  };
+}
+
+async function getDriver(): Promise<DbDriver> {
+  const configKey = getDbConfigKey();
+  if (globalForDb.__khataDriver && globalForDb.__khataDriverKey === configKey) {
+    return globalForDb.__khataDriver;
+  }
+
+  const explicitLocal = process.env.KHATA_DB_PATH?.trim();
+  const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
+  const tursoToken = process.env.TURSO_AUTH_TOKEN?.trim();
+
+  let driver: DbDriver;
+  if (!explicitLocal && tursoUrl) {
+    driver = createTursoDriver(tursoUrl, tursoToken);
+  } else {
+    const isVercelProd = process.env.VERCEL === "1" || Boolean(process.env.VERCEL_ENV);
+    if (!explicitLocal && isVercelProd) {
+      throw new Error(
+        "TURSO_DATABASE_URL and TURSO_AUTH_TOKEN are required in Vercel deployments."
+      );
+    }
+    driver = await createLocalSqliteDriver(getDbPath());
+  }
+
+  globalForDb.__khataDriver = driver;
+  globalForDb.__khataDriverKey = configKey;
+  return driver;
+}
+
+/**
+ * Safely ensures all required tables exist without dropping or deleting existing rows.
+ * Idempotent across both local SQLite and production Turso.
+ */
+export async function ensureSchema(): Promise<{
+  mode: "turso" | "local";
+  appliedMigrations: string[];
+}> {
+  const driver = await getDriver();
+  const configKey = getDbConfigKey();
+
+  if (globalForDb.__khataInitPromise && globalForDb.__khataInitKey === configKey) {
+    await globalForDb.__khataInitPromise;
+    return { mode: driver.mode, appliedMigrations: [] };
+  }
+
+  const appliedMigrations: string[] = [];
+  const initPromise = (async () => {
+    await driver.run(SCHEMA_STATEMENTS[0]);
+
+    for (const migration of MIGRATIONS) {
+      const existing = await driver.queryOne<{ id: string }>(
+        "SELECT id FROM schema_migrations WHERE id = ?",
+        [migration.id]
+      );
+      for (const stmt of migration.statements) {
+        await driver.run(stmt);
+      }
+      if (!existing) {
+        await driver.run("INSERT OR IGNORE INTO schema_migrations (id) VALUES (?)", [migration.id]);
+        appliedMigrations.push(migration.id);
+      }
+    }
+  })();
+
+  globalForDb.__khataInitKey = configKey;
+  globalForDb.__khataInitPromise = initPromise;
+
+  try {
+    await initPromise;
+  } catch (err) {
+    globalForDb.__khataInitPromise = undefined;
+    throw err;
+  }
+
+  return { mode: driver.mode, appliedMigrations };
+}
+
+export async function getDb(): Promise<DbDriver> {
+  await ensureSchema();
+  return getDriver();
 }
 
 export function parseOrderItems(itemsJson: string): OrderItem[] {
@@ -211,35 +469,36 @@ export function parseOrderItems(itemsJson: string): OrderItem[] {
   }
 }
 
-export function getCustomerById(customerId: number): CustomerRow | undefined {
-  const db = getDb();
-  return db
-    .prepare("SELECT id, shop_id, name, phone, language FROM customers WHERE id = ?")
-    .get(customerId) as CustomerRow | undefined;
+export async function getCustomerById(customerId: number): Promise<CustomerRow | undefined> {
+  const db = await getDb();
+  return db.queryOne<CustomerRow>(
+    "SELECT id, shop_id, name, phone, language FROM customers WHERE id = ?",
+    [customerId]
+  );
 }
 
-export function listCustomers(shopId: number): CustomerRow[] {
-  const db = getDb();
-  return db
-    .prepare("SELECT id, shop_id, name, phone, language FROM customers WHERE shop_id = ? ORDER BY id ASC")
-    .all(shopId) as CustomerRow[];
+export async function listCustomers(shopId: number): Promise<CustomerRow[]> {
+  const db = await getDb();
+  return db.queryAll<CustomerRow>(
+    "SELECT id, shop_id, name, phone, language FROM customers WHERE shop_id = ? ORDER BY id ASC",
+    [shopId]
+  );
 }
 
-export function getCustomerDue(customerId: number): {
+export async function getCustomerDue(customerId: number): Promise<{
   total_billed: number;
   total_paid: number;
   due: number;
-} {
-  const db = getDb();
-  const row = db
-    .prepare(
-      `
-      SELECT
-        COALESCE((SELECT SUM(total) FROM orders WHERE customer_id = ? AND status IN ('confirmed', 'delivered')), 0) AS total_billed,
-        COALESCE((SELECT SUM(amount) FROM payments WHERE customer_id = ?), 0) AS total_paid
-      `
-    )
-    .get(customerId, customerId) as { total_billed: number; total_paid: number };
+}> {
+  const db = await getDb();
+  const row = await db.queryOne<{ total_billed: number; total_paid: number }>(
+    `
+    SELECT
+      COALESCE((SELECT SUM(total) FROM orders WHERE customer_id = ? AND status IN ('confirmed', 'delivered')), 0) AS total_billed,
+      COALESCE((SELECT SUM(amount) FROM payments WHERE customer_id = ?), 0) AS total_paid
+    `,
+    [customerId, customerId]
+  );
 
   const totalBilled = Number(row?.total_billed ?? 0);
   const totalPaid = Number(row?.total_paid ?? 0);
@@ -250,59 +509,55 @@ export function getCustomerDue(customerId: number): {
   };
 }
 
-export function getShopCustomersWithDues(shopId: number): CustomerWithDue[] {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `
-      SELECT
-        c.id,
-        c.shop_id,
-        c.name,
-        c.phone,
-        c.language,
-        COALESCE(o.total_billed, 0) AS total_billed,
-        COALESCE(p.total_paid, 0) AS total_paid,
-        ROUND(COALESCE(o.total_billed, 0) - COALESCE(p.total_paid, 0), 2) AS due
-      FROM customers c
-      LEFT JOIN (
-        SELECT customer_id, SUM(total) AS total_billed
-        FROM orders
-        WHERE status IN ('confirmed', 'delivered')
-        GROUP BY customer_id
-      ) o ON o.customer_id = c.id
-      LEFT JOIN (
-        SELECT customer_id, SUM(amount) AS total_paid
-        FROM payments
-        GROUP BY customer_id
-      ) p ON p.customer_id = c.id
-      WHERE c.shop_id = ?
-      ORDER BY due DESC, c.id ASC
-      `
-    )
-    .all(shopId) as CustomerWithDue[];
-
-  return rows;
+export async function getShopCustomersWithDues(shopId: number): Promise<CustomerWithDue[]> {
+  const db = await getDb();
+  return db.queryAll<CustomerWithDue>(
+    `
+    SELECT
+      c.id,
+      c.shop_id,
+      c.name,
+      c.phone,
+      c.language,
+      COALESCE(o.total_billed, 0) AS total_billed,
+      COALESCE(p.total_paid, 0) AS total_paid,
+      ROUND(COALESCE(o.total_billed, 0) - COALESCE(p.total_paid, 0), 2) AS due
+    FROM customers c
+    LEFT JOIN (
+      SELECT customer_id, SUM(total) AS total_billed
+      FROM orders
+      WHERE status IN ('confirmed', 'delivered')
+      GROUP BY customer_id
+    ) o ON o.customer_id = c.id
+    LEFT JOIN (
+      SELECT customer_id, SUM(amount) AS total_paid
+      FROM payments
+      GROUP BY customer_id
+    ) p ON p.customer_id = c.id
+    WHERE c.shop_id = ?
+    ORDER BY due DESC, c.id ASC
+    `,
+    [shopId]
+  );
 }
 
-export function getCatalogItems(shopId: number): CatalogItemRow[] {
-  const db = getDb();
-  return db
-    .prepare(
-      "SELECT id, shop_id, name, aliases_json, unit, price_per_unit FROM catalog_items WHERE shop_id = ? ORDER BY id ASC"
-    )
-    .all(shopId) as CatalogItemRow[];
+export async function getCatalogItems(shopId: number): Promise<CatalogItemRow[]> {
+  const db = await getDb();
+  return db.queryAll<CatalogItemRow>(
+    "SELECT id, shop_id, name, aliases_json, unit, price_per_unit FROM catalog_items WHERE shop_id = ? ORDER BY id ASC",
+    [shopId]
+  );
 }
 
 /**
- * Computes item line totals and overall order total in deterministic server code from SQLite catalog prices.
+ * Computes item line totals and overall order total in deterministic server code from catalog prices.
  * Never delegates price math to an LLM.
  */
-export function priceItemsFromCatalog(
+export async function priceItemsFromCatalog(
   shopId: number,
   rawItems: Array<{ name: string; qty: number; unit: string }>
-): { items: OrderItem[]; total: number; hasUnpricedItems: boolean } {
-  const catalog = getCatalogItems(shopId);
+): Promise<{ items: OrderItem[]; total: number; hasUnpricedItems: boolean }> {
+  const catalog = await getCatalogItems(shopId);
   let total = 0;
   let hasUnpricedItems = false;
 
@@ -352,89 +607,97 @@ export function priceItemsFromCatalog(
   };
 }
 
-export function getLastConfirmedOrder(customerId: number): (OrderRow & { items: OrderItem[] }) | null {
-  const db = getDb();
-  const row = db
-    .prepare(
-      `
-      SELECT id, customer_id, items_json, total, status, deliver_on, created_at
-      FROM orders
-      WHERE customer_id = ? AND status IN ('confirmed', 'delivered')
-      ORDER BY datetime(created_at) DESC, id DESC
-      LIMIT 1
-      `
-    )
-    .get(customerId) as OrderRow | undefined;
+export async function getLastConfirmedOrder(
+  customerId: number
+): Promise<(OrderRow & { items: OrderItem[] }) | null> {
+  const db = await getDb();
+  const row = await db.queryOne<OrderRow>(
+    `
+    SELECT id, customer_id, items_json, total, status, deliver_on, created_at
+    FROM orders
+    WHERE customer_id = ? AND status IN ('confirmed', 'delivered')
+    ORDER BY datetime(created_at) DESC, id DESC
+    LIMIT 1
+    `,
+    [customerId]
+  );
 
   if (!row) return null;
   return { ...row, items: parseOrderItems(row.items_json) };
 }
 
-export function getOrderById(orderId: number): (OrderRow & { items: OrderItem[] }) | null {
-  const db = getDb();
-  const row = db
-    .prepare(
-      "SELECT id, customer_id, items_json, total, status, deliver_on, created_at FROM orders WHERE id = ?"
-    )
-    .get(orderId) as OrderRow | undefined;
+export async function getOrderById(
+  orderId: number
+): Promise<(OrderRow & { items: OrderItem[] }) | null> {
+  const db = await getDb();
+  const row = await db.queryOne<OrderRow>(
+    "SELECT id, customer_id, items_json, total, status, deliver_on, created_at FROM orders WHERE id = ?",
+    [orderId]
+  );
   if (!row) return null;
   return { ...row, items: parseOrderItems(row.items_json) };
 }
 
-export function createDraftOrder(params: {
+export async function createDraftOrder(params: {
   customerId: number;
   items: OrderItem[];
   total: number;
   deliverOn: string;
-}): OrderRow {
-  const db = getDb();
-  const res = db
-    .prepare(
-      `
-      INSERT INTO orders (customer_id, items_json, total, status, deliver_on)
-      VALUES (?, ?, ?, 'draft', ?)
-      `
-    )
-    .run(params.customerId, JSON.stringify(params.items), params.total, params.deliverOn);
+}): Promise<OrderRow & { items: OrderItem[] }> {
+  const db = await getDb();
+  const res = await db.run(
+    `
+    INSERT INTO orders (customer_id, items_json, total, status, deliver_on)
+    VALUES (?, ?, ?, 'draft', ?)
+    `,
+    [params.customerId, JSON.stringify(params.items), params.total, params.deliverOn]
+  );
 
-  return getOrderById(Number(res.lastInsertRowid))!;
+  const created = await getOrderById(res.lastInsertRowid);
+  if (!created) {
+    throw new Error("Failed to read back created draft order.");
+  }
+  return created;
 }
 
-export function updateDraftOrder(params: {
+export async function updateDraftOrder(params: {
   orderId: number;
   items?: OrderItem[];
   total?: number;
   deliverOn?: string | null;
-}): OrderRow | null {
-  const db = getDb();
-  const existing = getOrderById(params.orderId);
+}): Promise<(OrderRow & { items: OrderItem[] }) | null> {
+  const db = await getDb();
+  const existing = await getOrderById(params.orderId);
   if (!existing) return null;
 
   const nextItems = params.items ?? existing.items;
   const nextTotal = params.total !== undefined ? params.total : existing.total;
   const nextDeliverOn = params.deliverOn !== undefined ? params.deliverOn : existing.deliver_on;
 
-  db.prepare(
-    `UPDATE orders SET items_json = ?, total = ?, deliver_on = ? WHERE id = ?`
-  ).run(JSON.stringify(nextItems), nextTotal, nextDeliverOn, params.orderId);
+  await db.run(`UPDATE orders SET items_json = ?, total = ?, deliver_on = ? WHERE id = ?`, [
+    JSON.stringify(nextItems),
+    nextTotal,
+    nextDeliverOn,
+    params.orderId,
+  ]);
 
   return getOrderById(params.orderId);
 }
 
-export function confirmOrderInDb(params: {
+export async function confirmOrderInDb(params: {
   orderId: number;
   items?: OrderItem[];
   total?: number;
   deliverOn?: string | null;
   paidAmount?: number;
   paymentPromise?: { dueDate: string; note: string } | null;
-}): {
+}): Promise<{
   order: OrderRow & { items: OrderItem[] };
   paidAmount: number;
   dueAfter: number;
-} {
-  const db = getDb();
-  const existing = getOrderById(params.orderId);
+}> {
+  const db = await getDb();
+  const existing = await getOrderById(params.orderId);
   if (!existing) {
     throw new Error(`Order #${params.orderId} not found.`);
   }
@@ -447,168 +710,196 @@ export function confirmOrderInDb(params: {
   const nextDeliverOn = params.deliverOn !== undefined ? params.deliverOn : existing.deliver_on;
   const paidAmount = Math.max(0, Number(params.paidAmount ?? 0));
 
-  const tx = db.transaction(() => {
-    db.prepare(
+  await db.withTransaction(async (tx) => {
+    await tx.run(
       `
       UPDATE orders
       SET items_json = ?, total = ?, deliver_on = ?, status = 'confirmed'
       WHERE id = ?
-      `
-    ).run(JSON.stringify(nextItems), nextTotal, nextDeliverOn, params.orderId);
+      `,
+      [JSON.stringify(nextItems), nextTotal, nextDeliverOn, params.orderId]
+    );
 
     if (paidAmount > 0) {
-      db.prepare(
-        `INSERT INTO payments (customer_id, order_id, amount) VALUES (?, ?, ?)`
-      ).run(existing.customer_id, params.orderId, paidAmount);
+      await tx.run(`INSERT INTO payments (customer_id, order_id, amount) VALUES (?, ?, ?)`, [
+        existing.customer_id,
+        params.orderId,
+        paidAmount,
+      ]);
     }
 
     if (params.paymentPromise && params.paymentPromise.dueDate && params.paymentPromise.note) {
-      db.prepare(
-        `INSERT INTO promises (customer_id, kind, due_date, note, done) VALUES (?, 'payment', ?, ?, 0)`
-      ).run(existing.customer_id, params.paymentPromise.dueDate, params.paymentPromise.note);
+      await tx.run(
+        `INSERT INTO promises (customer_id, kind, due_date, note, done) VALUES (?, 'payment', ?, ?, 0)`,
+        [existing.customer_id, params.paymentPromise.dueDate, params.paymentPromise.note]
+      );
     }
   });
 
-  tx();
-
-  const updated = getOrderById(params.orderId)!;
-  const { due } = getCustomerDue(existing.customer_id);
+  const updated = (await getOrderById(params.orderId))!;
+  const { due } = await getCustomerDue(existing.customer_id);
   return { order: updated, paidAmount, dueAfter: due };
 }
 
-export function markOrderDeliveredInDb(orderId: number): OrderRow | null {
-  const db = getDb();
-  db.prepare(`UPDATE orders SET status = 'delivered' WHERE id = ? AND status = 'confirmed'`).run(
-    orderId
-  );
+export async function markOrderDeliveredInDb(
+  orderId: number
+): Promise<(OrderRow & { items: OrderItem[] }) | null> {
+  const db = await getDb();
+  await db.run(`UPDATE orders SET status = 'delivered' WHERE id = ? AND status = 'confirmed'`, [
+    orderId,
+  ]);
   return getOrderById(orderId);
 }
 
-export function recordPaymentInDb(params: {
+export async function recordPaymentInDb(params: {
   customerId: number;
   orderId?: number | null;
   amount: number;
-}): { paymentId: number; dueAfter: number } {
-  const db = getDb();
+}): Promise<{ paymentId: number; dueAfter: number }> {
+  const db = await getDb();
   if (params.amount <= 0) {
     throw new Error("Payment amount must be greater than zero.");
   }
 
-  const tx = db.transaction(() => {
-    const res = db
-      .prepare(`INSERT INTO payments (customer_id, order_id, amount) VALUES (?, ?, ?)`)
-      .run(params.customerId, params.orderId ?? null, params.amount);
+  return db.withTransaction(async (tx) => {
+    const res = await tx.run(
+      `INSERT INTO payments (customer_id, order_id, amount) VALUES (?, ?, ?)`,
+      [params.customerId, params.orderId ?? null, params.amount]
+    );
 
-    const { due } = getCustomerDue(params.customerId);
-    if (due <= 0) {
-      db.prepare(`UPDATE promises SET done = 1 WHERE customer_id = ? AND kind = 'payment'`).run(
-        params.customerId
-      );
+    const row = await tx.queryOne<{ total_billed: number; total_paid: number }>(
+      `
+      SELECT
+        COALESCE((SELECT SUM(total) FROM orders WHERE customer_id = ? AND status IN ('confirmed', 'delivered')), 0) AS total_billed,
+        COALESCE((SELECT SUM(amount) FROM payments WHERE customer_id = ?), 0) AS total_paid
+      `,
+      [params.customerId, params.customerId]
+    );
+    const dueAfter =
+      Math.round((Number(row?.total_billed ?? 0) - Number(row?.total_paid ?? 0)) * 100) / 100;
+
+    if (dueAfter <= 0) {
+      await tx.run(`UPDATE promises SET done = 1 WHERE customer_id = ? AND kind = 'payment'`, [
+        params.customerId,
+      ]);
     }
-    return { paymentId: Number(res.lastInsertRowid), dueAfter: due };
+    return { paymentId: res.lastInsertRowid, dueAfter };
   });
-
-  return tx();
 }
 
-export function createPromiseInDb(params: {
+export async function createPromiseInDb(params: {
   customerId: number;
   kind: PromiseKind;
   dueDate: string;
   note: string;
-}): PromiseRow {
-  const db = getDb();
-  const res = db
-    .prepare(`INSERT INTO promises (customer_id, kind, due_date, note, done) VALUES (?, ?, ?, ?, 0)`)
-    .run(params.customerId, params.kind, params.dueDate, params.note);
+}): Promise<PromiseRow> {
+  const db = await getDb();
+  const res = await db.run(
+    `INSERT INTO promises (customer_id, kind, due_date, note, done) VALUES (?, ?, ?, ?, 0)`,
+    [params.customerId, params.kind, params.dueDate, params.note]
+  );
 
-  return db
-    .prepare(`SELECT id, customer_id, kind, due_date, note, done FROM promises WHERE id = ?`)
-    .get(Number(res.lastInsertRowid)) as PromiseRow;
+  const row = await db.queryOne<PromiseRow>(
+    `SELECT id, customer_id, kind, due_date, note, done FROM promises WHERE id = ?`,
+    [res.lastInsertRowid]
+  );
+  if (!row) {
+    throw new Error("Failed to read back created promise.");
+  }
+  return row;
 }
 
-export function markPromiseDoneInDb(promiseId: number): void {
-  const db = getDb();
-  db.prepare(`UPDATE promises SET done = 1 WHERE id = ?`).run(promiseId);
+export async function markPromiseDoneInDb(promiseId: number): Promise<void> {
+  const db = await getDb();
+  await db.run(`UPDATE promises SET done = 1 WHERE id = ?`, [promiseId]);
 }
 
-export function getDraftOrders(shopId: number): DraftOrderView[] {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `
-      SELECT
-        o.id, o.customer_id, o.items_json, o.total, o.status, o.deliver_on, o.created_at,
-        c.name AS customer_name, c.phone AS customer_phone, c.language AS customer_language
-      FROM orders o
-      JOIN customers c ON c.id = o.customer_id
-      WHERE c.shop_id = ? AND o.status = 'draft'
-      ORDER BY datetime(o.created_at) DESC, o.id DESC
-      `
-    )
-    .all(shopId) as Array<
+export async function getDraftOrders(shopId: number): Promise<DraftOrderView[]> {
+  const db = await getDb();
+  const rows = await db.queryAll<
     OrderRow & {
       customer_name: string;
       customer_phone: string;
       customer_language: CustomerLanguage;
     }
-  >;
+  >(
+    `
+    SELECT
+      o.id, o.customer_id, o.items_json, o.total, o.status, o.deliver_on, o.created_at,
+      c.name AS customer_name, c.phone AS customer_phone, c.language AS customer_language
+    FROM orders o
+    JOIN customers c ON c.id = o.customer_id
+    WHERE c.shop_id = ? AND o.status = 'draft'
+    ORDER BY datetime(o.created_at) DESC, o.id DESC
+    `,
+    [shopId]
+  );
+
+  const customers = await getShopCustomersWithDues(shopId);
+  const dueMap = new Map(customers.map((c) => [c.id, c.due]));
 
   return rows.map((row) => ({
     ...row,
     items: parseOrderItems(row.items_json),
-    customer_due: getCustomerDue(row.customer_id).due,
+    customer_due: dueMap.get(row.customer_id) ?? 0,
   }));
 }
 
-export function getTodayDeliveries(shopId: number, todayISO: string): DeliveryOrderView[] {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `
-      SELECT
-        o.id, o.customer_id, o.items_json, o.total, o.status, o.deliver_on, o.created_at,
-        c.name AS customer_name, c.phone AS customer_phone
-      FROM orders o
-      JOIN customers c ON c.id = o.customer_id
-      WHERE c.shop_id = ?
-        AND o.status = 'confirmed'
-        AND (o.deliver_on IS NULL OR o.deliver_on <= ?)
-      ORDER BY o.deliver_on ASC, o.id ASC
-      `
-    )
-    .all(shopId, todayISO) as Array<
+export async function getTodayDeliveries(
+  shopId: number,
+  todayISO: string
+): Promise<DeliveryOrderView[]> {
+  const db = await getDb();
+  const rows = await db.queryAll<
     OrderRow & {
       customer_name: string;
       customer_phone: string;
     }
-  >;
+  >(
+    `
+    SELECT
+      o.id, o.customer_id, o.items_json, o.total, o.status, o.deliver_on, o.created_at,
+      c.name AS customer_name, c.phone AS customer_phone
+    FROM orders o
+    JOIN customers c ON c.id = o.customer_id
+    WHERE c.shop_id = ?
+      AND o.status = 'confirmed'
+      AND (o.deliver_on IS NULL OR o.deliver_on <= ?)
+    ORDER BY o.deliver_on ASC, o.id ASC
+    `,
+    [shopId, todayISO]
+  );
+
+  const customers = await getShopCustomersWithDues(shopId);
+  const dueMap = new Map(customers.map((c) => [c.id, c.due]));
 
   return rows.map((row) => ({
     ...row,
     items: parseOrderItems(row.items_json),
-    customer_due: getCustomerDue(row.customer_id).due,
+    customer_due: dueMap.get(row.customer_id) ?? 0,
     is_overdue: Boolean(row.deliver_on && row.deliver_on < todayISO),
   }));
 }
 
-export function getTodayCollections(shopId: number, todayISO: string): CollectionItemView[] {
-  const db = getDb();
-  const customersWithDues = getShopCustomersWithDues(shopId);
-  const openPromises = db
-    .prepare(
-      `
-      SELECT p.id, p.customer_id, p.kind, p.due_date, p.note, p.done
-      FROM promises p
-      JOIN customers c ON c.id = p.customer_id
-      WHERE c.shop_id = ?
-        AND p.kind = 'payment'
-        AND p.done = 0
-        AND p.due_date <= ?
-      ORDER BY p.due_date ASC
-      `
-    )
-    .all(shopId, todayISO) as PromiseRow[];
+export async function getTodayCollections(
+  shopId: number,
+  todayISO: string
+): Promise<CollectionItemView[]> {
+  const db = await getDb();
+  const customersWithDues = await getShopCustomersWithDues(shopId);
+  const openPromises = await db.queryAll<PromiseRow>(
+    `
+    SELECT p.id, p.customer_id, p.kind, p.due_date, p.note, p.done
+    FROM promises p
+    JOIN customers c ON c.id = p.customer_id
+    WHERE c.shop_id = ?
+      AND p.kind = 'payment'
+      AND p.done = 0
+      AND p.due_date <= ?
+    ORDER BY p.due_date ASC
+    `,
+    [shopId, todayISO]
+  );
 
   const promisesByCustomer = new Map<number, PromiseRow[]>();
   for (const p of openPromises) {
@@ -629,7 +920,7 @@ export function getTodayCollections(shopId: number, todayISO: string): Collectio
     }));
 }
 
-export function addMemoryRef(params: {
+export async function addMemoryRef(params: {
   shopId: number;
   customerId: number;
   spaceId: string;
@@ -637,54 +928,58 @@ export function addMemoryRef(params: {
   memoryId?: number | null;
   kind: string;
   summaryText: string;
-}): MemoryRefRow {
-  const db = getDb();
-  const res = db
-    .prepare(
-      `
-      INSERT INTO memory_refs (shop_id, customer_id, space_id, source_id, memory_id, kind, summary_text)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-      `
-    )
-    .run(
+}): Promise<MemoryRefRow> {
+  const db = await getDb();
+  const res = await db.run(
+    `
+    INSERT INTO memory_refs (shop_id, customer_id, space_id, source_id, memory_id, kind, summary_text)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    `,
+    [
       params.shopId,
       params.customerId,
       params.spaceId,
       params.sourceId,
       params.memoryId ?? null,
       params.kind,
-      params.summaryText
-    );
+      params.summaryText,
+    ]
+  );
 
-  return db
-    .prepare("SELECT * FROM memory_refs WHERE id = ?")
-    .get(Number(res.lastInsertRowid)) as MemoryRefRow;
-}
-
-export function getCustomerMemoryRefs(customerId: number, kind?: string): MemoryRefRow[] {
-  const db = getDb();
-  if (kind) {
-    return db
-      .prepare(
-        "SELECT * FROM memory_refs WHERE customer_id = ? AND kind = ? ORDER BY datetime(updated_at) DESC, id DESC"
-      )
-      .all(customerId, kind) as MemoryRefRow[];
+  const row = await db.queryOne<MemoryRefRow>("SELECT * FROM memory_refs WHERE id = ?", [
+    res.lastInsertRowid,
+  ]);
+  if (!row) {
+    throw new Error("Failed to read back created memory reference.");
   }
-  return db
-    .prepare(
-      "SELECT * FROM memory_refs WHERE customer_id = ? ORDER BY datetime(updated_at) DESC, id DESC"
-    )
-    .all(customerId) as MemoryRefRow[];
+  return row;
 }
 
-export function updateMemoryRef(params: {
+export async function getCustomerMemoryRefs(
+  customerId: number,
+  kind?: string
+): Promise<MemoryRefRow[]> {
+  const db = await getDb();
+  if (kind) {
+    return db.queryAll<MemoryRefRow>(
+      "SELECT * FROM memory_refs WHERE customer_id = ? AND kind = ? ORDER BY datetime(updated_at) DESC, id DESC",
+      [customerId, kind]
+    );
+  }
+  return db.queryAll<MemoryRefRow>(
+    "SELECT * FROM memory_refs WHERE customer_id = ? ORDER BY datetime(updated_at) DESC, id DESC",
+    [customerId]
+  );
+}
+
+export async function updateMemoryRef(params: {
   id: number;
   sourceId?: string;
   memoryId?: number | null;
   summaryText: string;
-}): void {
-  const db = getDb();
-  db.prepare(
+}): Promise<void> {
+  const db = await getDb();
+  await db.run(
     `
     UPDATE memory_refs
     SET source_id = COALESCE(?, source_id),
@@ -692,18 +987,21 @@ export function updateMemoryRef(params: {
         summary_text = ?,
         updated_at = datetime('now')
     WHERE id = ?
-    `
-  ).run(params.sourceId ?? null, params.memoryId ?? null, params.summaryText, params.id);
+    `,
+    [params.sourceId ?? null, params.memoryId ?? null, params.summaryText, params.id]
+  );
 }
 
-export function getShopSpaceIds(shopId: number): string[] {
-  const db = getDb();
-  const fromRefs = db
-    .prepare("SELECT DISTINCT space_id FROM memory_refs WHERE shop_id = ?")
-    .all(shopId) as Array<{ space_id: string }>;
-  const fromCustomers = db
-    .prepare("SELECT id FROM customers WHERE shop_id = ?")
-    .all(shopId) as Array<{ id: number }>;
+export async function getShopSpaceIds(shopId: number): Promise<string[]> {
+  const db = await getDb();
+  const fromRefs = await db.queryAll<{ space_id: string }>(
+    "SELECT DISTINCT space_id FROM memory_refs WHERE shop_id = ?",
+    [shopId]
+  );
+  const fromCustomers = await db.queryAll<{ id: number }>(
+    "SELECT id FROM customers WHERE shop_id = ?",
+    [shopId]
+  );
 
   const spaces = new Set<string>();
   spaces.add(`shop_${shopId}`);
@@ -712,121 +1010,96 @@ export function getShopSpaceIds(shopId: number): string[] {
   return Array.from(spaces);
 }
 
-export function deleteMemoryRefsForCustomer(customerId: number): void {
-  const db = getDb();
-  db.prepare("DELETE FROM memory_refs WHERE customer_id = ?").run(customerId);
+export async function deleteMemoryRefsForCustomer(customerId: number): Promise<void> {
+  const db = await getDb();
+  await db.run("DELETE FROM memory_refs WHERE customer_id = ?", [customerId]);
 }
 
-export function deleteMemoryRefsForShop(shopId: number): void {
-  const db = getDb();
-  db.prepare("DELETE FROM memory_refs WHERE shop_id = ?").run(shopId);
+export async function deleteMemoryRefsForShop(shopId: number): Promise<void> {
+  const db = await getDb();
+  await db.run("DELETE FROM memory_refs WHERE shop_id = ?", [shopId]);
 }
 
-export function appendChatMessage(params: {
+export async function appendChatMessage(params: {
   shopId: number;
   customerId: number;
   role: "customer" | "assistant" | "system";
   content: string;
   orderId?: number | null;
-}): ChatMessageRow {
-  const db = getDb();
-  const res = db
-    .prepare(
-      `
-      INSERT INTO chat_messages (shop_id, customer_id, role, content, order_id)
-      VALUES (?, ?, ?, ?, ?)
-      `
-    )
-    .run(params.shopId, params.customerId, params.role, params.content, params.orderId ?? null);
+}): Promise<ChatMessageRow> {
+  const db = await getDb();
+  const res = await db.run(
+    `
+    INSERT INTO chat_messages (shop_id, customer_id, role, content, order_id)
+    VALUES (?, ?, ?, ?, ?)
+    `,
+    [params.shopId, params.customerId, params.role, params.content, params.orderId ?? null]
+  );
 
-  return db
-    .prepare("SELECT * FROM chat_messages WHERE id = ?")
-    .get(Number(res.lastInsertRowid)) as ChatMessageRow;
+  const row = await db.queryOne<ChatMessageRow>("SELECT * FROM chat_messages WHERE id = ?", [
+    res.lastInsertRowid,
+  ]);
+  if (!row) {
+    throw new Error("Failed to read back created chat message.");
+  }
+  return row;
 }
 
-export function getChatHistory(customerId: number, limit = 30): ChatMessageRow[] {
-  const db = getDb();
-  return db
-    .prepare(
-      `
-      SELECT id, shop_id, customer_id, role, content, order_id, created_at
-      FROM chat_messages
-      WHERE customer_id = ?
-      ORDER BY id DESC
-      LIMIT ?
-      `
-    )
-    .all(customerId, limit)
-    .reverse() as ChatMessageRow[];
+export async function getChatHistory(customerId: number, limit = 30): Promise<ChatMessageRow[]> {
+  const db = await getDb();
+  const rows = await db.queryAll<ChatMessageRow>(
+    `
+    SELECT id, shop_id, customer_id, role, content, order_id, created_at
+    FROM chat_messages
+    WHERE customer_id = ?
+    ORDER BY id DESC
+    LIMIT ?
+    `,
+    [customerId, limit]
+  );
+  return rows.reverse();
 }
 
-export function getLatestCustomerMessage(customerId: number): string | null {
-  const db = getDb();
-  const row = db
-    .prepare(
-      `
-      SELECT content
-      FROM chat_messages
-      WHERE customer_id = ? AND role = 'customer'
-      ORDER BY id DESC
-      LIMIT 1
-      `
-    )
-    .get(customerId) as { content: string } | undefined;
+export async function getLatestCustomerMessage(customerId: number): Promise<string | null> {
+  const db = await getDb();
+  const row = await db.queryOne<{ content: string }>(
+    `
+    SELECT content
+    FROM chat_messages
+    WHERE customer_id = ? AND role = 'customer'
+    ORDER BY id DESC
+    LIMIT 1
+    `,
+    [customerId]
+  );
   return row?.content ?? null;
 }
 
-export interface OrderWithCustomerView extends OrderRow {
-  items: OrderItem[];
-  customer_name: string;
-  customer_phone: string;
-  customer_language: CustomerLanguage;
-  customer_due: number;
-}
-
-export interface SalesOverviewPoint {
-  date: string;
-  label: string;
-  sales: number;
-  orders: number;
-}
-
-export interface OwnerDashboardStats {
-  todaySales: number;
-  totalOrders: number;
-  pendingCount: number;
-  outForDeliveryCount: number;
-  deliveredCount: number;
-  pendingDues: number;
-  duesCustomerCount: number;
-  pendingDeliveries: number;
-  salesOverview: SalesOverviewPoint[];
-}
-
-export function getAllOrdersWithCustomers(shopId: number): OrderWithCustomerView[] {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `
-      SELECT
-        o.id, o.customer_id, o.items_json, o.total, o.status, o.deliver_on, o.created_at,
-        c.name AS customer_name, c.phone AS customer_phone, c.language AS customer_language
-      FROM orders o
-      JOIN customers c ON c.id = o.customer_id
-      WHERE c.shop_id = ?
-      ORDER BY o.id DESC
-      `
-    )
-    .all(shopId) as Array<
+export async function getAllOrdersWithCustomers(
+  shopId: number
+): Promise<OrderWithCustomerView[]> {
+  const db = await getDb();
+  const rows = await db.queryAll<
     OrderRow & {
       customer_name: string;
       customer_phone: string;
       customer_language: CustomerLanguage;
     }
-  >;
+  >(
+    `
+    SELECT
+      o.id, o.customer_id, o.items_json, o.total, o.status, o.deliver_on, o.created_at,
+      c.name AS customer_name, c.phone AS customer_phone, c.language AS customer_language
+    FROM orders o
+    JOIN customers c ON c.id = o.customer_id
+    WHERE c.shop_id = ?
+    ORDER BY o.id DESC
+    `,
+    [shopId]
+  );
 
   const dueMap = new Map<number, number>();
-  for (const c of getShopCustomersWithDues(shopId)) {
+  for (const c of await getShopCustomersWithDues(shopId)) {
     dueMap.set(c.id, c.due);
   }
 
@@ -837,32 +1110,35 @@ export function getAllOrdersWithCustomers(shopId: number): OrderWithCustomerView
   }));
 }
 
-export function getLatestDraftOrder(customerId: number): (OrderRow & { items: OrderItem[] }) | null {
-  const db = getDb();
-  const row = db
-    .prepare(
-      `
-      SELECT id, customer_id, items_json, total, status, deliver_on, created_at
-      FROM orders
-      WHERE customer_id = ? AND status = 'draft'
-      ORDER BY id DESC
-      LIMIT 1
-      `
-    )
-    .get(customerId) as OrderRow | undefined;
+export async function getLatestDraftOrder(
+  customerId: number
+): Promise<(OrderRow & { items: OrderItem[] }) | null> {
+  const db = await getDb();
+  const row = await db.queryOne<OrderRow>(
+    `
+    SELECT id, customer_id, items_json, total, status, deliver_on, created_at
+    FROM orders
+    WHERE customer_id = ? AND status = 'draft'
+    ORDER BY id DESC
+    LIMIT 1
+    `,
+    [customerId]
+  );
 
   if (!row) return null;
   return { ...row, items: parseOrderItems(row.items_json) };
 }
 
-export function getOwnerDashboardStats(
+export async function getOwnerDashboardStats(
   shopId: number,
   todayISO: string
-): OwnerDashboardStats {
-  const db = getDb();
-  const allOrders = getAllOrdersWithCustomers(shopId);
-  const customers = getShopCustomersWithDues(shopId);
-  const deliveries = getTodayDeliveries(shopId, todayISO);
+): Promise<OwnerDashboardStats> {
+  const db = await getDb();
+  const [allOrders, customers, deliveries] = await Promise.all([
+    getAllOrdersWithCustomers(shopId),
+    getShopCustomersWithDues(shopId),
+    getTodayDeliveries(shopId, todayISO),
+  ]);
 
   let pendingCount = 0;
   let outForDeliveryCount = 0;
@@ -877,22 +1153,21 @@ export function getOwnerDashboardStats(
   const pendingDues = customers.reduce((sum, c) => sum + (c.due > 0 ? c.due : 0), 0);
   const duesCustomerCount = customers.filter((c) => c.due > 0).length;
 
-  // Build 7-day sales overview ending at todayISO using SQLite IST date arithmetic
+  // Build 7-day sales overview ending at todayISO using SQLite IST date arithmetic.
   // Only confirmed and delivered orders count as completed sales (never drafts).
-  const dailyRows = db
-    .prepare(
-      `
-      SELECT
-        date(o.created_at, '+330 minutes') AS day,
-        ROUND(SUM(o.total), 2) AS sales,
-        COUNT(*) AS orders
-      FROM orders o
-      JOIN customers c ON c.id = o.customer_id
-      WHERE c.shop_id = ? AND o.status IN ('confirmed', 'delivered')
-      GROUP BY day
-      `
-    )
-    .all(shopId) as Array<{ day: string; sales: number; orders: number }>;
+  const dailyRows = await db.queryAll<{ day: string; sales: number; orders: number }>(
+    `
+    SELECT
+      date(o.created_at, '+330 minutes') AS day,
+      ROUND(SUM(o.total), 2) AS sales,
+      COUNT(*) AS orders
+    FROM orders o
+    JOIN customers c ON c.id = o.customer_id
+    WHERE c.shop_id = ? AND o.status IN ('confirmed', 'delivered')
+    GROUP BY day
+    `,
+    [shopId]
+  );
 
   const dailyMap = new Map<string, { sales: number; orders: number }>();
   for (const r of dailyRows) {
@@ -903,10 +1178,11 @@ export function getOwnerDashboardStats(
 
   const salesOverview: SalesOverviewPoint[] = [];
   for (let offset = -6; offset <= 0; offset += 1) {
-    const dayRow = db
-      .prepare(`SELECT date(?, ?) AS d`)
-      .get(todayISO, `${offset} days`) as { d: string };
-    const dateStr = dayRow.d;
+    const dayRow = await db.queryOne<{ d: string }>(`SELECT date(?, ?) AS d`, [
+      todayISO,
+      `${offset} days`,
+    ]);
+    const dateStr = dayRow?.d ?? todayISO;
     const weekdayLabel = new Intl.DateTimeFormat("en-IN", {
       timeZone: "Asia/Kolkata",
       weekday: "short",

@@ -18,15 +18,25 @@ export async function GET(req: NextRequest) {
   }
 
   const today = getTodayIST();
+  const [stats, allOrders, drafts, deliveries, collections, customers, catalog] = await Promise.all([
+    getOwnerDashboardStats(shopId, today),
+    getAllOrdersWithCustomers(shopId),
+    getDraftOrders(shopId),
+    getTodayDeliveries(shopId, today),
+    getTodayCollections(shopId, today),
+    getShopCustomersWithDues(shopId),
+    getCatalogItems(shopId),
+  ]);
+
   return NextResponse.json({
     shopId,
     today,
-    stats: getOwnerDashboardStats(shopId, today),
-    allOrders: getAllOrdersWithCustomers(shopId),
-    drafts: getDraftOrders(shopId),
-    deliveries: getTodayDeliveries(shopId, today),
-    collections: getTodayCollections(shopId, today),
-    customers: getShopCustomersWithDues(shopId),
-    catalog: getCatalogItems(shopId),
+    stats,
+    allOrders,
+    drafts,
+    deliveries,
+    collections,
+    customers,
+    catalog,
   });
 }

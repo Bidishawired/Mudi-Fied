@@ -46,12 +46,12 @@ export async function POST(
       return NextResponse.json({ error: "Invalid order ID." }, { status: 400 });
     }
 
-    const existing = getOrderById(orderId);
+    const existing = await getOrderById(orderId);
     if (!existing) {
       return NextResponse.json({ error: "Order not found." }, { status: 404 });
     }
 
-    const customer = getCustomerById(existing.customer_id);
+    const customer = await getCustomerById(existing.customer_id);
     if (!customer) {
       return NextResponse.json({ error: "Customer not found." }, { status: 404 });
     }
@@ -70,14 +70,14 @@ export async function POST(
     let finalTotal = existing.total;
 
     if (input.items) {
-      const repriced = priceItemsFromCatalog(customer.shop_id, input.items);
+      const repriced = await priceItemsFromCatalog(customer.shop_id, input.items);
       finalItems = repriced.items;
       finalTotal = input.total !== undefined ? input.total : repriced.total;
     } else if (input.total !== undefined) {
       finalTotal = input.total;
     }
 
-    const { order, paidAmount, dueAfter } = confirmOrderInDb({
+    const { order, paidAmount, dueAfter } = await confirmOrderInDb({
       orderId,
       items: finalItems,
       total: finalTotal,
@@ -90,7 +90,7 @@ export async function POST(
     const todayISO = getTodayIST();
     const dateLabel = formatShortDateIST(todayISO);
     const itemsText = order.items.map((i) => `${i.qty} ${i.unit} ${i.name}`).join(" + ");
-    const customerMsg = input.customerMessage || getLatestCustomerMessage(customer.id);
+    const customerMsg = input.customerMessage || (await getLatestCustomerMessage(customer.id));
     const msgSnippet = customerMsg ? ` Customer said: "${customerMsg}".` : "";
     const orderOutcome =
       paidAmount > 0

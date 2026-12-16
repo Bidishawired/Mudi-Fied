@@ -22,12 +22,12 @@ export async function POST(req: NextRequest) {
     }
 
     const { customerId, orderId, amount } = parsed.data;
-    const customer = getCustomerById(customerId);
+    const customer = await getCustomerById(customerId);
     if (!customer) {
       return NextResponse.json({ error: "Customer not found." }, { status: 404 });
     }
 
-    const { paymentId, dueAfter } = recordPaymentInDb({
+    const { paymentId, dueAfter } = await recordPaymentInDb({
       customerId,
       orderId: orderId ?? null,
       amount,

@@ -6,5 +6,5 @@ export async function GET(req: NextRequest) {
   if (!Number.isInteger(shopId) || shopId <= 0) {
     return NextResponse.json({ error: "Valid shopId is required." }, { status: 400 });
   }
-  return NextResponse.json({ customers: listCustomers(shopId) });
+  return NextResponse.json({ customers: await listCustomers(shopId) });
 }

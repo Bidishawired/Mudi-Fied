@@ -264,9 +264,9 @@ export async function remember(
     if (
       Number.isInteger(numericShopId) &&
       Number.isInteger(numericCustId) &&
-      getCustomerById(numericCustId)
+      (await getCustomerById(numericCustId))
     ) {
-      addMemoryRef({
+      await addMemoryRef({
         shopId: numericShopId,
         customerId: numericCustId,
         spaceId,
@@ -322,7 +322,7 @@ export async function correct(
     let matchedRefId: number | undefined;
 
     if (!targetMemoryId && Number.isInteger(numericCustId)) {
-      const refs = getCustomerMemoryRefs(numericCustId, params.kind);
+      const refs = await getCustomerMemoryRefs(numericCustId, params.kind);
       const latestRef = refs[0];
       if (latestRef) {
         matchedRefId = latestRef.id;
@@ -364,7 +364,7 @@ export async function correct(
     if (targetMemoryId) {
       const result = await mem.memories.correct(targetMemoryId, formattedText);
       if (matchedRefId) {
-        updateMemoryRef({
+        await updateMemoryRef({
           id: matchedRefId,
           sourceId: result.source.id,
           memoryId: null,
@@ -373,9 +373,9 @@ export async function correct(
       } else if (
         Number.isInteger(numericShopId) &&
         Number.isInteger(numericCustId) &&
-        getCustomerById(numericCustId)
+        (await getCustomerById(numericCustId))
       ) {
-        addMemoryRef({
+        await addMemoryRef({
           shopId: numericShopId,
           customerId: numericCustId,
           spaceId,
@@ -409,7 +409,7 @@ export async function correct(
     });
 
     if (matchedRefId) {
-      updateMemoryRef({
+      await updateMemoryRef({
         id: matchedRefId,
         sourceId: source.id,
         summaryText: formattedText,
@@ -417,9 +417,9 @@ export async function correct(
     } else if (
       Number.isInteger(numericShopId) &&
       Number.isInteger(numericCustId) &&
-      getCustomerById(numericCustId)
+      (await getCustomerById(numericCustId))
     ) {
-      addMemoryRef({
+      await addMemoryRef({
         shopId: numericShopId,
         customerId: numericCustId,
         spaceId,
@@ -471,7 +471,7 @@ export async function forget(
 
       const numericCustId = Number(customerId);
       if (Number.isInteger(numericCustId)) {
-        deleteMemoryRefsForCustomer(numericCustId);
+        await deleteMemoryRefsForCustomer(numericCustId);
       }
 
       return {
@@ -484,7 +484,7 @@ export async function forget(
     // Shop-wide forget: combine SQLite-tracked customer spaces with any `shop_<shopId>` spaces on Geniffy
     const numericShopId = Number(shopId);
     const spaceSet = new Set<string>(
-      Number.isInteger(numericShopId) ? getShopSpaceIds(numericShopId) : [`shop_${shopId}`]
+      Number.isInteger(numericShopId) ? await getShopSpaceIds(numericShopId) : [`shop_${shopId}`]
     );
 
     try {
@@ -512,7 +512,7 @@ export async function forget(
     }
 
     if (Number.isInteger(numericShopId)) {
-      deleteMemoryRefsForShop(numericShopId);
+      await deleteMemoryRefsForShop(numericShopId);
     }
 
     return {

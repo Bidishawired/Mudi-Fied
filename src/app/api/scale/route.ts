@@ -29,15 +29,15 @@ export async function POST(req: NextRequest) {
 
     const { shopId, customer: customerRef, item, kg } = parsed.data;
     let customer =
-      typeof customerRef === "number" ? getCustomerById(customerRef) : undefined;
+      typeof customerRef === "number" ? await getCustomerById(customerRef) : undefined;
 
     if (!customer && typeof customerRef === "string") {
       const asNum = Number(customerRef);
       if (Number.isInteger(asNum) && asNum > 0) {
-        customer = getCustomerById(asNum);
+        customer = await getCustomerById(asNum);
       } else {
         const lower = customerRef.toLowerCase();
-        customer = listCustomers(shopId).find((c) => c.name.toLowerCase() === lower);
+        customer = (await listCustomers(shopId)).find((c) => c.name.toLowerCase() === lower);
       }
     }
 
@@ -49,15 +49,15 @@ export async function POST(req: NextRequest) {
     }
 
     const roundedKg = Math.round(kg * 1000) / 1000;
-    const priced = priceItemsFromCatalog(shopId, [{ name: item, qty: roundedKg, unit: "kg" }]);
-    const draftOrder = createDraftOrder({
+    const priced = await priceItemsFromCatalog(shopId, [{ name: item, qty: roundedKg, unit: "kg" }]);
+    const draftOrder = await createDraftOrder({
       customerId: customer.id,
       items: priced.items,
       total: priced.total,
       deliverOn: getTodayIST(),
     });
 
-    appendChatMessage({
+    await appendChatMessage({
       shopId,
       customerId: customer.id,
       role: "assistant",

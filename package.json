@@ -7,11 +7,13 @@
     "build": "next build --webpack",
     "start": "next start",
     "lint": "next lint",
+    "migrate": "tsx scripts/migrate.ts",
     "seed": "tsx scripts/seed.ts",
     "test:memory": "tsx --test tests/memory.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.9.0",
+    "@libsql/client": "^0.18.0",
     "better-sqlite3": "^13.2.0",
     "geniffy": "^0.8.0",
     "lucide-react": "^1.92.0",

@@ -37,12 +37,12 @@ export async function PATCH(
       return NextResponse.json({ error: "Invalid order ID." }, { status: 400 });
     }
 
-    const existing = getOrderById(orderId);
+    const existing = await getOrderById(orderId);
     if (!existing) {
       return NextResponse.json({ error: "Order not found." }, { status: 404 });
     }
 
-    const customer = getCustomerById(existing.customer_id);
+    const customer = await getCustomerById(existing.customer_id);
     if (!customer) {
       return NextResponse.json({ error: "Customer not found." }, { status: 404 });
     }
@@ -60,7 +60,7 @@ export async function PATCH(
     const dateLabel = formatShortDateIST(todayISO);
 
     if (parsed.data.action === "deliver") {
-      const updated = markOrderDeliveredInDb(orderId);
+      const updated = await markOrderDeliveredInDb(orderId);
       const itemsText = existing.items.map((i) => `${i.qty} ${i.unit} ${i.name}`).join(" + ");
       const memRes = await remember(
         customer.shop_id,
@@ -86,12 +86,12 @@ export async function PATCH(
     let nextTotal = parsed.data.total ?? existing.total;
 
     if (parsed.data.items) {
-      const repriced = priceItemsFromCatalog(customer.shop_id, parsed.data.items);
+      const repriced = await priceItemsFromCatalog(customer.shop_id, parsed.data.items);
       nextItems = repriced.items;
       nextTotal = parsed.data.total !== undefined ? parsed.data.total : repriced.total;
     }
 
-    const updated = updateDraftOrder({
+    const updated = await updateDraftOrder({
       orderId,
       items: nextItems,
       total: nextTotal,
@@ -101,7 +101,7 @@ export async function PATCH(
     // If order was already confirmed/delivered, correct stale Geniffy memory
     let memoryWarning: string | undefined;
     if (existing.status !== "draft" && updated) {
-      const { due } = getCustomerDue(customer.id);
+      const { due } = await getCustomerDue(customer.id);
       const itemsText = nextItems.map((i) => `${i.qty} ${i.unit} ${i.name}`).join(" + ");
       const corrRes = await correct(customer.shop_id, customer.id, {
         kind: "order",

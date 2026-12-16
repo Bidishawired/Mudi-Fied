@@ -1,69 +1,105 @@
+import fs from "node:fs";
+import path from "node:path";
 import { getTodayIST } from "../src/lib/date";
 import { getDb, getDbPath } from "../src/lib/db";
 
-function seed() {
-  const db = getDb();
+function loadLocalEnv() {
+  for (const filename of [".env.local", ".env"]) {
+    const filePath = path.join(process.cwd(), filename);
+    if (!fs.existsSync(filePath)) continue;
+    for (const line of fs.readFileSync(filePath, "utf8").split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const eq = trimmed.indexOf("=");
+      if (eq === -1) continue;
+      const key = trimmed.slice(0, eq).trim();
+      const val = trimmed.slice(eq + 1).trim().replace(/^["']|["']$/g, "");
+      if (key && !process.env[key]) {
+        process.env[key] = val;
+      }
+    }
+  }
+}
+
+async function seed() {
+  loadLocalEnv();
+  const args = new Set(process.argv.slice(2));
+  const shouldReset = args.has("--reset");
+  const forceRemote = args.has("--force");
+
+  const db = await getDb();
   const today = getTodayIST();
+  const targetLabel = db.mode === "turso" ? "Turso remote database" : `SQLite (${getDbPath()})`;
 
-  console.log(`Seeding SQLite database at ${getDbPath()} (today IST: ${today})...`);
-
-  const tx = db.transaction(() => {
-    db.exec(`
-      DELETE FROM chat_messages;
-      DELETE FROM memory_refs;
-      DELETE FROM promises;
-      DELETE FROM payments;
-      DELETE FROM orders;
-      DELETE FROM catalog_items;
-      DELETE FROM customers;
-      DELETE FROM sqlite_sequence;
-    `);
-
-    const insertCustomer = db.prepare(
-      `INSERT INTO customers (shop_id, name, phone, language) VALUES (?, ?, ?, ?)`
+  if (shouldReset && db.mode === "turso" && !forceRemote) {
+    throw new Error(
+      "Refusing --reset on Turso production database without --force to protect live data."
     );
+  }
+
+  const existing = await db.queryOne<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM customers");
+  if (!shouldReset && (existing?.cnt ?? 0) > 0) {
+    console.log(
+      `Database (${targetLabel}) already has ${existing?.cnt} customers. Skipping seed to preserve existing data (pass --reset to overwrite).`
+    );
+    return;
+  }
+
+  console.log(`Seeding ${targetLabel} (today IST: ${today})...`);
+
+  await db.withTransaction(async (tx) => {
+    if (shouldReset) {
+      await tx.run("DELETE FROM chat_messages");
+      await tx.run("DELETE FROM memory_refs");
+      await tx.run("DELETE FROM promises");
+      await tx.run("DELETE FROM payments");
+      await tx.run("DELETE FROM orders");
+      await tx.run("DELETE FROM catalog_items");
+      await tx.run("DELETE FROM customers");
+    }
 
     // 4 fake customers (fake names, fake numbers) for Shop 1
-    // Customer #1: Rina (clean slate for the 4-step SAVE -> RETURN -> RETRIEVE -> CONTINUE demo)
-    insertCustomer.run(1, "Rina", "+91 90000 00001", "en");
-    // Customer #2: Bikram (Bangla speaker with an open delivery & partial due)
-    const bikramId = Number(
-      insertCustomer.run(1, "Bikram", "+91 90000 00002", "bn").lastInsertRowid
+    await tx.run(
+      `INSERT INTO customers (shop_id, name, phone, language) VALUES (?, ?, ?, ?)`,
+      [1, "Rina", "+91 90000 00001", "en"]
     );
-    // Customer #3: Farhana (Hinglish speaker with due + payment promise due today)
-    const farhanaId = Number(
-      insertCustomer.run(1, "Farhana", "+91 90000 00003", "hinglish").lastInsertRowid
+    const bikramRes = await tx.run(
+      `INSERT INTO customers (shop_id, name, phone, language) VALUES (?, ?, ?, ?)`,
+      [1, "Bikram", "+91 90000 00002", "bn"]
     );
-    // Customer #4: Soumen (settled customer, zero due)
-    const soumenId = Number(
-      insertCustomer.run(1, "Soumen", "+91 90000 00004", "bn").lastInsertRowid
+    const farhanaRes = await tx.run(
+      `INSERT INTO customers (shop_id, name, phone, language) VALUES (?, ?, ?, ?)`,
+      [1, "Farhana", "+91 90000 00003", "hinglish"]
     );
-
-    // Fake test catalog prices (used by SQL/server code only; LLM never computes money)
-    // Note: 5 kg Atta (5 * ₹170 = ₹850) + 1 kg Sugar (1 * ₹50 = ₹50) = ₹900 total (half = ₹450 due)
-    const insertCatalog = db.prepare(
-      `INSERT INTO catalog_items (shop_id, name, aliases_json, unit, price_per_unit) VALUES (?, ?, ?, ?, ?)`
-    );
-    insertCatalog.run(1, "Atta", JSON.stringify(["atta", "aata", "wheat flour", "flour", "আটা"]), "kg", 170);
-    insertCatalog.run(1, "Sugar", JSON.stringify(["sugar", "chini", "চিনি"]), "kg", 50);
-    insertCatalog.run(1, "Gobindobhog Rice", JSON.stringify(["rice", "chawal", "chal", "চাল"]), "kg", 90);
-    insertCatalog.run(1, "Masoor Dal", JSON.stringify(["dal", "masoor dal", "musur dal", "ডাল"]), "kg", 130);
-    insertCatalog.run(1, "Mustard Oil", JSON.stringify(["mustard oil", "sarson tel", "sorser tel", "সরষের তেল", "oil"]), "L", 180);
-    insertCatalog.run(1, "Darjeeling Tea", JSON.stringify(["tea", "cha", "chai", "চা"]), "kg", 400);
-
-    // Sample existing orders/payments/promises for Bikram, Farhana, and Soumen
-    const insertOrder = db.prepare(
-      `INSERT INTO orders (customer_id, items_json, total, status, deliver_on) VALUES (?, ?, ?, ?, ?)`
-    );
-    const insertPayment = db.prepare(
-      `INSERT INTO payments (customer_id, order_id, amount) VALUES (?, ?, ?)`
-    );
-    const insertPromise = db.prepare(
-      `INSERT INTO promises (customer_id, kind, due_date, note, done) VALUES (?, ?, ?, ?, 0)`
+    const soumenRes = await tx.run(
+      `INSERT INTO customers (shop_id, name, phone, language) VALUES (?, ?, ?, ?)`,
+      [1, "Soumen", "+91 90000 00004", "bn"]
     );
 
-    const bikramOrderId = Number(
-      insertOrder.run(
+    const bikramId = bikramRes.lastInsertRowid;
+    const farhanaId = farhanaRes.lastInsertRowid;
+    const soumenId = soumenRes.lastInsertRowid;
+
+    // Fake test catalog prices
+    const catalogSeed: Array<[string, string[], string, number]> = [
+      ["Atta", ["atta", "aata", "wheat flour", "flour", "আটা"], "kg", 170],
+      ["Sugar", ["sugar", "chini", "চিনি"], "kg", 50],
+      ["Gobindobhog Rice", ["rice", "chawal", "chal", "চাল"], "kg", 90],
+      ["Masoor Dal", ["dal", "masoor dal", "musur dal", "ডাল"], "kg", 130],
+      ["Mustard Oil", ["mustard oil", "sarson tel", "sorser tel", "সরষের তেল", "oil"], "L", 180],
+      ["Darjeeling Tea", ["tea", "cha", "chai", "চা"], "kg", 400],
+    ];
+
+    for (const [name, aliases, unit, price] of catalogSeed) {
+      await tx.run(
+        `INSERT INTO catalog_items (shop_id, name, aliases_json, unit, price_per_unit) VALUES (?, ?, ?, ?, ?)`,
+        [1, name, JSON.stringify(aliases), unit, price]
+      );
+    }
+
+    const bikramOrderRes = await tx.run(
+      `INSERT INTO orders (customer_id, items_json, total, status, deliver_on) VALUES (?, ?, ?, ?, ?)`,
+      [
         bikramId,
         JSON.stringify([
           { name: "Gobindobhog Rice", qty: 2, unit: "kg", unitPrice: 90, lineTotal: 180 },
@@ -71,13 +107,18 @@ function seed() {
         ]),
         360,
         "confirmed",
-        today
-      ).lastInsertRowid
+        today,
+      ]
     );
-    insertPayment.run(bikramId, bikramOrderId, 160);
+    await tx.run(`INSERT INTO payments (customer_id, order_id, amount) VALUES (?, ?, ?)`, [
+      bikramId,
+      bikramOrderRes.lastInsertRowid,
+      160,
+    ]);
 
-    const farhanaOrderId = Number(
-      insertOrder.run(
+    const farhanaOrderRes = await tx.run(
+      `INSERT INTO orders (customer_id, items_json, total, status, deliver_on) VALUES (?, ?, ?, ?, ?)`,
+      [
         farhanaId,
         JSON.stringify([
           { name: "Masoor Dal", qty: 2, unit: "kg", unitPrice: 130, lineTotal: 260 },
@@ -85,26 +126,46 @@ function seed() {
         ]),
         360,
         "delivered",
-        today
-      ).lastInsertRowid
+        today,
+      ]
     );
-    insertPayment.run(farhanaId, farhanaOrderId, 100);
-    insertPromise.run(farhanaId, "payment", today, "Promised ₹260 UPI by evening");
+    await tx.run(`INSERT INTO payments (customer_id, order_id, amount) VALUES (?, ?, ?)`, [
+      farhanaId,
+      farhanaOrderRes.lastInsertRowid,
+      100,
+    ]);
+    await tx.run(
+      `INSERT INTO promises (customer_id, kind, due_date, note, done) VALUES (?, 'payment', ?, ?, 0)`,
+      [farhanaId, today, "Promised ₹260 UPI by evening"]
+    );
 
-    const soumenOrderId = Number(
-      insertOrder.run(
+    const soumenOrderRes = await tx.run(
+      `INSERT INTO orders (customer_id, items_json, total, status, deliver_on) VALUES (?, ?, ?, ?, ?)`,
+      [
         soumenId,
-        JSON.stringify([{ name: "Darjeeling Tea", qty: 0.5, unit: "kg", unitPrice: 400, lineTotal: 200 }]),
+        JSON.stringify([
+          { name: "Darjeeling Tea", qty: 0.5, unit: "kg", unitPrice: 400, lineTotal: 200 },
+        ]),
         200,
         "delivered",
-        today
-      ).lastInsertRowid
+        today,
+      ]
     );
-    insertPayment.run(soumenId, soumenOrderId, 200);
+    await tx.run(`INSERT INTO payments (customer_id, order_id, amount) VALUES (?, ?, ?)`, [
+      soumenId,
+      soumenOrderRes.lastInsertRowid,
+      200,
+    ]);
   });
 
-  tx();
-  console.log("Seed complete: 1 shop, 4 fake customers (Rina, Bikram, Farhana, Soumen), 6 fake catalog items.");
+  console.log(
+    "Seed complete: 1 shop, 4 fake customers (Rina, Bikram, Farhana, Soumen), 6 fake catalog items."
+  );
 }
 
-seed();
+seed()
+  .then(() => process.exit(0))
+  .catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });

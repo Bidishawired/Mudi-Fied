@@ -20,13 +20,13 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const customer = getCustomerById(parsed.data.customerId);
+    const customer = await getCustomerById(parsed.data.customerId);
     if (!customer) {
       return NextResponse.json({ error: "Customer not found." }, { status: 404 });
     }
 
-    const { due } = getCustomerDue(customer.id);
-    const collections = getTodayCollections(customer.shop_id, getTodayIST());
+    const { due } = await getCustomerDue(customer.id);
+    const collections = await getTodayCollections(customer.shop_id, getTodayIST());
     const entry = collections.find((c) => c.customer_id === customer.id);
     const language = parsed.data.language ?? customer.language;
 

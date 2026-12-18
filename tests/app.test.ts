@@ -27,13 +27,19 @@ function extractCookie(res: Response): string {
   return setCookie.split(";")[0];
 }
 
-function makeReq(url: string, init?: { method?: string; cookie?: string; body?: unknown }) {
+function makeReq(
+  url: string,
+  init?: { method?: string; cookie?: string; body?: unknown; ip?: string }
+) {
   const headers: Record<string, string> = {};
   if (init?.body !== undefined) {
     headers["Content-Type"] = "application/json";
   }
   if (init?.cookie) {
     headers.cookie = init.cookie;
+  }
+  if (init?.ip) {
+    headers["x-forwarded-for"] = init.ip;
   }
   return new NextRequest(url, {
     method: init?.method || "GET",
@@ -66,7 +72,23 @@ test("1. Authentication: owner registration, login, logout, 401 & cross-shop iso
   const unauthRes = await ownerRoute.GET(makeReq("http://localhost/api/owner"));
   assert.equal(unauthRes.status, 401);
 
-  // Register first owner -> gets shop #1
+  // First-owner registration WITHOUT claim code MUST fail (403)
+  delete process.env.OWNER_CLAIM_CODE;
+  const blockedRegRes = await registerRoute.POST(
+    makeReq("http://localhost/api/auth/register", {
+      method: "POST",
+      body: {
+        name: "Unauthorized Claimer",
+        email: "unauth@test.in",
+        password: "password123",
+        shopName: "Hijacked Shop",
+      },
+    })
+  );
+  assert.equal(blockedRegRes.status, 403);
+
+  // Register first owner with valid one-time server OWNER_CLAIM_CODE -> gets shop #1
+  process.env.OWNER_CLAIM_CODE = "test-claim-secret-phase1";
   const reg1Res = await registerRoute.POST(
     makeReq("http://localhost/api/auth/register", {
       method: "POST",
@@ -75,13 +97,31 @@ test("1. Authentication: owner registration, login, logout, 401 & cross-shop iso
         email: "owner1@test.in",
         password: "password123",
         shopName: "Test Kirana One",
+        claimCode: "test-claim-secret-phase1",
       },
     })
   );
   assert.equal(reg1Res.status, 201);
   const reg1Json = await reg1Res.json();
   shop1Id = reg1Json.shop.id;
+  assert.equal(shop1Id, 1);
   owner1Cookie = extractCookie(reg1Res);
+
+  // Attempting to reuse the same OWNER_CLAIM_CODE after bootstrap MUST fail (403)
+  const reuseRes = await registerRoute.POST(
+    makeReq("http://localhost/api/auth/register", {
+      method: "POST",
+      body: {
+        name: "Reuser",
+        email: "reuse@test.in",
+        password: "password123",
+        shopName: "Reuse Shop",
+        claimCode: "test-claim-secret-phase1",
+      },
+    })
+  );
+  assert.equal(reuseRes.status, 403);
+  delete process.env.OWNER_CLAIM_CODE;
 
   // Duplicate email rejected with 409
   const dupRes = await registerRoute.POST(
@@ -664,4 +704,226 @@ test("7. UI regressions: cancelled order badge priority & multi-shop chat header
   const cust1Payload = await cust1ListRes.json();
   assert.equal(cust1Payload.shop.id, shop1Id);
   assert.equal(cust1Payload.customers.length, 1);
+});
+
+test("8. Security: one-time owner bootstrap lock, reuse blocking, concurrency race & Shop #1 preservation", async () => {
+  const { hashPassword } = await import("../src/lib/auth");
+  const {
+    BootstrapAlreadyCompletedError,
+    BootstrapRequiredError,
+    bootstrapFirstOwnerInDb,
+    countOwners,
+    createOwnerWithShop,
+    ensureSchema,
+    getCustomerDue,
+    getDb,
+    isOwnerBootstrapped,
+  } = await import("../src/lib/db");
+  const registerRoute = await import("../src/app/api/auth/register/route");
+  const loginRoute = await import("../src/app/api/auth/login/route");
+  const meRoute = await import("../src/app/api/auth/me/route");
+  const ownerRoute = await import("../src/app/api/owner/route");
+
+  const prevDbPath = process.env.KHATA_DB_PATH;
+  const prevClaimCode = process.env.OWNER_CLAIM_CODE;
+  const raceDbPath = path.join(tempDir, "bootstrap-race-test.db");
+  const cliDbPath = path.join(tempDir, "bootstrap-cli-test.db");
+
+  try {
+    // --- Part A: Concurrent HTTP claim race & reuse blocking on fresh DB with pre-existing Shop #1 business data ---
+    process.env.KHATA_DB_PATH = raceDbPath;
+    delete process.env.OWNER_CLAIM_CODE;
+    await ensureSchema();
+    const raceDb = await getDb();
+
+    // Seed pre-existing Shop #1 customer, confirmed order, and payment
+    const seededCust = await raceDb.run(
+      `INSERT INTO customers (shop_id, name, phone, language) VALUES (1, 'Seeded Rina', '+91 90000 00001', 'bn')`
+    );
+    const seededOrder = await raceDb.run(
+      `INSERT INTO orders (customer_id, items_json, total, status, deliver_on) VALUES (?, '[]', 950, 'confirmed', '2026-12-18')`,
+      [seededCust.lastInsertRowid]
+    );
+    await raceDb.run(
+      `INSERT INTO payments (customer_id, order_id, amount) VALUES (?, ?, 500)`,
+      [seededCust.lastInsertRowid, seededOrder.lastInsertRowid]
+    );
+
+    assert.equal(await isOwnerBootstrapped(), false);
+
+    // 1. Direct call to createOwnerWithShop while owners=0 must fail (no bypass!)
+    await assert.rejects(
+      () =>
+        createOwnerWithShop({
+          name: "Bypass Attempt",
+          email: "bypass@test.in",
+          passwordHash: hashPassword("password123"),
+          shopName: "Bypass Shop",
+        }),
+      BootstrapRequiredError
+    );
+
+    // 2. Registration without claimCode must fail (403), leaving owners=0
+    const noCodeRes = await registerRoute.POST(
+      makeReq("http://localhost/api/auth/register", {
+        method: "POST",
+        ip: "10.0.1.1",
+        body: {
+          name: "No Code",
+          email: "nocode@test.in",
+          password: "password123",
+          shopName: "Shop",
+        },
+      })
+    );
+    assert.equal(noCodeRes.status, 403);
+    assert.equal(await countOwners(), 0);
+
+    // 3. Registration with wrong claimCode even when OWNER_CLAIM_CODE is configured must fail (403)
+    process.env.OWNER_CLAIM_CODE = "ultra-secret-bootstrap-code-2026";
+    const wrongCodeRes = await registerRoute.POST(
+      makeReq("http://localhost/api/auth/register", {
+        method: "POST",
+        ip: "10.0.1.2",
+        body: {
+          name: "Wrong Code",
+          email: "wrongcode@test.in",
+          password: "password123",
+          shopName: "Shop",
+          claimCode: "wrong-code",
+        },
+      })
+    );
+    assert.equal(wrongCodeRes.status, 403);
+    assert.equal(await countOwners(), 0);
+
+    // 4. Simultaneous concurrent first-owner claims with the valid code: ONLY ONE MUST SUCCEED
+    const concurrentCalls = Array.from({ length: 5 }, (_, idx) =>
+      registerRoute.POST(
+        makeReq("http://localhost/api/auth/register", {
+          method: "POST",
+          ip: `10.0.2.${idx + 1}`,
+          body: {
+            name: `Racer ${idx + 1}`,
+            email: `racer${idx + 1}@test.in`,
+            password: "password123",
+            shopName: `Racer Shop ${idx + 1}`,
+            claimCode: "ultra-secret-bootstrap-code-2026",
+          },
+        })
+      )
+    );
+    const raceResponses = await Promise.all(concurrentCalls);
+    const succeeded = raceResponses.filter((r) => r.status === 201);
+    const rejected = raceResponses.filter((r) => r.status === 403 || r.status === 409);
+
+    assert.equal(succeeded.length, 1, "Exactly one concurrent first-owner claim must succeed");
+    assert.equal(rejected.length, 4, "All remaining concurrent claims must be rejected");
+    assert.equal(await countOwners(), 1);
+    assert.equal(await isOwnerBootstrapped(), true);
+
+    const winnerCookie = extractCookie(succeeded[0]);
+    const winnerJson = await succeeded[0].json();
+    assert.equal(winnerJson.shop.id, 1);
+
+    // 5. Reusing claim code after bootstrap MUST fail (403)
+    const reuseAfterRace = await registerRoute.POST(
+      makeReq("http://localhost/api/auth/register", {
+        method: "POST",
+        ip: "10.0.1.99",
+        body: {
+          name: "Late Reuser",
+          email: "reuser@test.in",
+          password: "password123",
+          shopName: "Late Shop",
+          claimCode: "ultra-secret-bootstrap-code-2026",
+        },
+      })
+    );
+    assert.equal(reuseAfterRace.status, 403);
+
+    // 6. Verify /api/auth/me never leaks OWNER_CLAIM_CODE
+    const meRes = await meRoute.GET(
+      makeReq("http://localhost/api/auth/me", { cookie: winnerCookie })
+    );
+    const meText = await meRes.text();
+    assert.equal(meText.includes("ultra-secret-bootstrap-code-2026"), false);
+
+    // 7. Verify winner owns Shop #1 and existing customer/order/payment financial records are intact
+    const ownerDash = await ownerRoute.GET(
+      makeReq("http://localhost/api/owner", { cookie: winnerCookie })
+    );
+    assert.equal(ownerDash.status, 200);
+    const ownerDashJson = await ownerDash.json();
+    assert.equal(ownerDashJson.shopId, 1);
+    assert.equal(ownerDashJson.customers.length, 1);
+    assert.equal(ownerDashJson.customers[0].name, "Seeded Rina");
+    assert.equal((await getCustomerDue(seededCust.lastInsertRowid, 1)).due, 450);
+
+    // 8. Normal new-shop registration (without claimCode) still works for Shop #2, isolated from Shop #1
+    const shop2Res = await registerRoute.POST(
+      makeReq("http://localhost/api/auth/register", {
+        method: "POST",
+        ip: "10.0.3.1",
+        body: {
+          name: "Independent Owner",
+          email: "indep@test.in",
+          password: "password123",
+          shopName: "Independent Shop 2",
+        },
+      })
+    );
+    assert.equal(shop2Res.status, 201);
+    const shop2Cookie = extractCookie(shop2Res);
+    const shop2Dash = await (
+      await ownerRoute.GET(makeReq("http://localhost/api/owner", { cookie: shop2Cookie }))
+    ).json();
+    assert.equal(shop2Dash.shopId, 2);
+    assert.equal(shop2Dash.customers.length, 0);
+
+    // --- Part B: Server-side CLI bootstrap path & permanent lock ---
+    process.env.KHATA_DB_PATH = cliDbPath;
+    delete process.env.OWNER_CLAIM_CODE;
+    await ensureSchema();
+
+    const cliBoot = await bootstrapFirstOwnerInDb({
+      name: "CLI Admin",
+      email: "cli@test.in",
+      passwordHash: hashPassword("CliSecret123!"),
+      shopName: "CLI Bootstrapped Shop",
+      method: "cli",
+    });
+    assert.equal(cliBoot.shop.id, 1);
+    assert.equal(await isOwnerBootstrapped(), true);
+
+    // Second CLI bootstrap call MUST fail permanently
+    await assert.rejects(
+      () =>
+        bootstrapFirstOwnerInDb({
+          name: "Second CLI",
+          email: "cli2@test.in",
+          passwordHash: hashPassword("CliSecret123!"),
+          shopName: "Duplicate Claim",
+          method: "cli",
+        }),
+      BootstrapAlreadyCompletedError
+    );
+
+    // Normal owner login works cleanly after CLI bootstrap
+    const cliLoginRes = await loginRoute.POST(
+      makeReq("http://localhost/api/auth/login", {
+        method: "POST",
+        ip: "10.0.4.1",
+        body: { email: "cli@test.in", password: "CliSecret123!" },
+      })
+    );
+    assert.equal(cliLoginRes.status, 200);
+  } finally {
+    process.env.KHATA_DB_PATH = prevDbPath;
+    if (prevClaimCode !== undefined) {
+      process.env.OWNER_CLAIM_CODE = prevClaimCode;
+    } else {
+      delete process.env.OWNER_CLAIM_CODE;
+    }
+  }
 });

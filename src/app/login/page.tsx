@@ -56,6 +56,7 @@ function LoginFormInner() {
   const [regPassword, setRegPassword] = useState("");
   const [regPhone, setRegPhone] = useState("");
   const [regAddress, setRegAddress] = useState("");
+  const [regClaimCode, setRegClaimCode] = useState("");
   const [regLocation, setRegLocation] = useState<ShopLocationValue>({
     latitude: "",
     longitude: "",
@@ -133,6 +134,7 @@ function LoginFormInner() {
           latitude: latNum !== null && Number.isFinite(latNum) ? latNum : null,
           longitude: lngNum !== null && Number.isFinite(lngNum) ? lngNum : null,
           mapUrl: regLocation.mapUrl.trim() || null,
+          ...(me?.hasAnyOwner === false ? { claimCode: regClaimCode.trim() } : {}),
         }),
       });
       const data = await res.json();
@@ -303,7 +305,10 @@ function LoginFormInner() {
 
             {me?.hasAnyOwner === false && tab === "register" && (
               <div className="mb-4 rounded-xl border border-[#D99A3D]/40 bg-[#FFF4DC] px-4 py-3 text-xs text-[#6B4A10]">
-                First-time setup: Registering the first owner claims the starter shop (#1) and preserves all existing seeded khata records. Subsequent registrations create brand-new isolated shops.
+                <strong>Protected First-Time Setup:</strong> Claiming Starter Shop #1 requires either running{" "}
+                <code className="rounded bg-white/80 px-1 py-0.5 font-mono">npm run bootstrap-owner</code>{" "}
+                in the server terminal or entering the one-time server{" "}
+                <code className="rounded bg-white/80 px-1 py-0.5 font-mono">OWNER_CLAIM_CODE</code> below. Once claimed, bootstrap is permanently locked.
               </div>
             )}
 
@@ -431,6 +436,21 @@ function LoginFormInner() {
                     />
                   </div>
                 </div>
+                {me?.hasAnyOwner === false && (
+                  <div>
+                    <label className="mb-1.5 block text-xs font-semibold text-[#5E4A44]">
+                      One-Time Owner Claim Code
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      value={regClaimCode}
+                      onChange={(e) => setRegClaimCode(e.target.value)}
+                      placeholder="Server OWNER_CLAIM_CODE (or run npm run bootstrap-owner)"
+                      className="w-full rounded-xl border border-[#D99A3D]/60 bg-[#FFF4DC]/50 px-3.5 py-2.5 text-sm outline-none focus:border-[#8F251F]"
+                    />
+                  </div>
+                )}
                 <ShopLocationPicker
                   shopName={regShopName}
                   address={regAddress}

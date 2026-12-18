@@ -480,9 +480,18 @@ async function createLocalSqliteDriver(targetPath: string): Promise<DbDriver> {
   db.pragma("journal_mode = WAL");
   db.pragma("foreign_keys = ON");
 
-  let txChain = Promise.resolve();
+  let lockChain = Promise.resolve();
 
-  const executor: DbExecutor = {
+  function runSerialized<R>(fn: () => Promise<R>): Promise<R> {
+    const next = lockChain.then(fn, fn);
+    lockChain = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  const rawExecutor: DbExecutor = {
     async queryAll<T>(sql: string, args: SqlArg[] = []): Promise<T[]> {
       return db.prepare(sql).all(...args) as T[];
     },
@@ -501,28 +510,36 @@ async function createLocalSqliteDriver(targetPath: string): Promise<DbDriver> {
     },
   };
 
+  const executor: DbExecutor = {
+    queryAll<T>(sql: string, args: SqlArg[] = []): Promise<T[]> {
+      return runSerialized(() => rawExecutor.queryAll<T>(sql, args));
+    },
+    queryOne<T>(sql: string, args: SqlArg[] = []): Promise<T | undefined> {
+      return runSerialized(() => rawExecutor.queryOne<T>(sql, args));
+    },
+    run(sql: string, args: SqlArg[] = []) {
+      return runSerialized(() => rawExecutor.run(sql, args));
+    },
+    exec(sql: string) {
+      return runSerialized(() => rawExecutor.exec(sql));
+    },
+  };
+
   return {
     mode: "local",
     ...executor,
-    async withTransaction<R>(fn: (tx: DbExecutor) => Promise<R>): Promise<R> {
-      const runInsideLock = async (): Promise<R> => {
+    withTransaction<R>(fn: (tx: DbExecutor) => Promise<R>): Promise<R> {
+      return runSerialized(async () => {
         db.exec("BEGIN IMMEDIATE");
         try {
-          const res = await fn(executor);
+          const res = await fn(rawExecutor);
           db.exec("COMMIT");
           return res;
         } catch (err) {
           db.exec("ROLLBACK");
           throw err;
         }
-      };
-
-      const next = txChain.then(runInsideLock, runInsideLock);
-      txChain = next.then(
-        () => undefined,
-        () => undefined
-      );
-      return next;
+      });
     },
   };
 }
@@ -634,6 +651,21 @@ export async function ensureSchema(): Promise<{
       await addColumnIfMissing(driver, "shops", "latitude", "REAL");
       await addColumnIfMissing(driver, "shops", "longitude", "REAL");
       await addColumnIfMissing(driver, "shops", "map_url", "TEXT");
+    });
+
+    await applyMigration("005_owner_bootstrap_lock", async () => {
+      await driver.run(`
+        CREATE TABLE IF NOT EXISTS owner_bootstrap_state (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          claimed_by_owner_id INTEGER NOT NULL REFERENCES owners(id) ON DELETE RESTRICT,
+          method TEXT NOT NULL CHECK (method IN ('cli', 'claim_code')),
+          claimed_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )
+      `);
+      await driver.run(`
+        INSERT OR IGNORE INTO owner_bootstrap_state (id, claimed_by_owner_id, method)
+        SELECT 1, id, 'cli' FROM owners ORDER BY id ASC LIMIT 1
+      `);
     });
   })();
 
@@ -771,6 +803,145 @@ export async function getOwnerByEmail(email: string): Promise<OwnerRow | undefin
   );
 }
 
+export class BootstrapAlreadyCompletedError extends Error {
+  constructor(message = "Initial owner bootstrap is already completed and permanently disabled.") {
+    super(message);
+    this.name = "BootstrapAlreadyCompletedError";
+  }
+}
+
+export class BootstrapRequiredError extends Error {
+  constructor(
+    message = "Initial shop owner must be bootstrapped first via server CLI (npm run bootstrap-owner) or valid OWNER_CLAIM_CODE."
+  ) {
+    super(message);
+    this.name = "BootstrapRequiredError";
+  }
+}
+
+const STARTER_CATALOG: Array<[string, string[], string, number, number]> = [
+  ["Atta", ["atta", "wheat flour", "আটা"], "kg", 55, 40],
+  ["Sugar", ["sugar", "chini", "চিনি"], "kg", 48, 30],
+  ["Gobindobhog Rice", ["rice", "chal", "চাল"], "kg", 90, 45],
+  ["Masoor Dal", ["dal", "masoor dal", "ডাল"], "kg", 130, 25],
+  ["Mustard Oil", ["oil", "mustard oil", "সরষের তেল"], "L", 180, 20],
+];
+
+export async function isOwnerBootstrapped(): Promise<boolean> {
+  const db = await getDb();
+  const [ownerRow, lockRow] = await Promise.all([
+    db.queryOne<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM owners"),
+    db.queryOne<{ id: number }>("SELECT id FROM owner_bootstrap_state WHERE id = 1"),
+  ]);
+  return Number(ownerRow?.cnt ?? 0) > 0 || Boolean(lockRow);
+}
+
+/**
+ * Atomically claims Shop #1 for the first owner and locks bootstrap permanently via a singleton row.
+ */
+export async function bootstrapFirstOwnerInDb(params: {
+  name: string;
+  email: string;
+  passwordHash: string;
+  shopName: string;
+  phone?: string;
+  address?: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  mapUrl?: string | null;
+  method: "cli" | "claim_code";
+}): Promise<{ owner: Omit<OwnerRow, "password_hash">; shop: ShopRow }> {
+  const db = await getDb();
+  const existingEmail = await getOwnerByEmail(params.email);
+  if (existingEmail) {
+    throw new Error("An account with this email already exists.");
+  }
+
+  try {
+    return await db.withTransaction(async (tx) => {
+      const ownerCountRow = await tx.queryOne<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM owners");
+      const lockRow = await tx.queryOne<{ id: number }>(
+        "SELECT id FROM owner_bootstrap_state WHERE id = 1"
+      );
+      if (Number(ownerCountRow?.cnt ?? 0) > 0 || lockRow) {
+        throw new BootstrapAlreadyCompletedError();
+      }
+
+      await tx.run(
+        `
+        INSERT INTO shops (id, name, phone, address, latitude, longitude, map_url)
+        VALUES (1, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          phone = CASE WHEN excluded.phone != '' THEN excluded.phone ELSE shops.phone END,
+          address = CASE WHEN excluded.address != '' THEN excluded.address ELSE shops.address END,
+          latitude = COALESCE(excluded.latitude, shops.latitude),
+          longitude = COALESCE(excluded.longitude, shops.longitude),
+          map_url = COALESCE(excluded.map_url, shops.map_url)
+        `,
+        [
+          params.shopName.trim(),
+          params.phone ?? "",
+          params.address ?? "",
+          params.latitude ?? null,
+          params.longitude ?? null,
+          params.mapUrl ?? null,
+        ]
+      );
+
+      const ownerRes = await tx.run(
+        `INSERT INTO owners (shop_id, name, email, password_hash) VALUES (1, ?, ?, ?)`,
+        [params.name.trim(), params.email.trim().toLowerCase(), params.passwordHash]
+      );
+
+      // Singleton PK (id = 1) guarantees only one concurrent bootstrap transaction can succeed
+      await tx.run(
+        `INSERT INTO owner_bootstrap_state (id, claimed_by_owner_id, method) VALUES (1, ?, ?)`,
+        [ownerRes.lastInsertRowid, params.method]
+      );
+
+      const shop = (await tx.queryOne<ShopRow>(
+        "SELECT id, name, phone, address, latitude, longitude, map_url, created_at FROM shops WHERE id = 1"
+      ))!;
+      const owner = (await tx.queryOne<OwnerRow>(
+        "SELECT id, shop_id, name, email, password_hash, created_at FROM owners WHERE id = ?",
+        [ownerRes.lastInsertRowid]
+      ))!;
+
+      await logAuditEvent(tx, {
+        shopId: 1,
+        actorRole: "owner",
+        actorId: owner.id,
+        action: "owner_bootstrapped",
+        entityType: "owner",
+        entityId: owner.id,
+        details: { method: params.method, shopId: 1 },
+      });
+
+      return {
+        owner: {
+          id: owner.id,
+          shop_id: owner.shop_id,
+          name: owner.name,
+          email: owner.email,
+          created_at: owner.created_at,
+        },
+        shop,
+      };
+    });
+  } catch (err) {
+    if (err instanceof BootstrapAlreadyCompletedError) throw err;
+    const msg = err instanceof Error ? err.message : "";
+    if (/UNIQUE constraint failed.*owner_bootstrap_state/i.test(msg)) {
+      throw new BootstrapAlreadyCompletedError();
+    }
+    throw err;
+  }
+}
+
+/**
+ * Registers an owner for a brand-new isolated shop (Shop #2+). Never assigns Shop #1 or existing data.
+ */
 export async function createOwnerWithShop(params: {
   name: string;
   email: string;
@@ -790,61 +961,32 @@ export async function createOwnerWithShop(params: {
 
   return db.withTransaction(async (tx) => {
     const ownerCountRow = await tx.queryOne<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM owners");
-    const isFirstOwner = Number(ownerCountRow?.cnt ?? 0) === 0;
+    const lockRow = await tx.queryOne<{ id: number }>(
+      "SELECT id FROM owner_bootstrap_state WHERE id = 1"
+    );
+    if (Number(ownerCountRow?.cnt ?? 0) === 0 || !lockRow) {
+      throw new BootstrapRequiredError();
+    }
 
-    let shopId = 1;
-    if (isFirstOwner) {
+    const shopRes = await tx.run(
+      `INSERT INTO shops (name, phone, address, latitude, longitude, map_url) VALUES (?, ?, ?, ?, ?, ?)`,
+      [
+        params.shopName.trim(),
+        params.phone ?? "",
+        params.address ?? "",
+        params.latitude ?? null,
+        params.longitude ?? null,
+        params.mapUrl ?? null,
+      ]
+    );
+    const shopId = shopRes.lastInsertRowid;
+
+    for (const [itemName, aliases, unit, price, stock] of STARTER_CATALOG) {
       await tx.run(
-        `
-        INSERT INTO shops (id, name, phone, address, latitude, longitude, map_url)
-        VALUES (1, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          name = excluded.name,
-          phone = CASE WHEN excluded.phone != '' THEN excluded.phone ELSE shops.phone END,
-          address = CASE WHEN excluded.address != '' THEN excluded.address ELSE shops.address END,
-          latitude = COALESCE(excluded.latitude, shops.latitude),
-          longitude = COALESCE(excluded.longitude, shops.longitude),
-          map_url = COALESCE(excluded.map_url, shops.map_url)
-        `,
-        [
-          params.shopName,
-          params.phone ?? "",
-          params.address ?? "",
-          params.latitude ?? null,
-          params.longitude ?? null,
-          params.mapUrl ?? null,
-        ]
+        `INSERT INTO catalog_items (shop_id, name, aliases_json, unit, price_per_unit, stock_qty, low_stock_threshold)
+         VALUES (?, ?, ?, ?, ?, ?, 10)`,
+        [shopId, itemName, JSON.stringify(aliases), unit, price, stock]
       );
-      shopId = 1;
-    } else {
-      const shopRes = await tx.run(
-        `INSERT INTO shops (name, phone, address, latitude, longitude, map_url) VALUES (?, ?, ?, ?, ?, ?)`,
-        [
-          params.shopName,
-          params.phone ?? "",
-          params.address ?? "",
-          params.latitude ?? null,
-          params.longitude ?? null,
-          params.mapUrl ?? null,
-        ]
-      );
-      shopId = shopRes.lastInsertRowid;
-
-      // Seed starter catalog items for a newly registered independent shop
-      const starterCatalog: Array<[string, string[], string, number, number]> = [
-        ["Atta", ["atta", "wheat flour", "আটা"], "kg", 55, 40],
-        ["Sugar", ["sugar", "chini", "চিনি"], "kg", 48, 30],
-        ["Gobindobhog Rice", ["rice", "chal", "চাল"], "kg", 90, 45],
-        ["Masoor Dal", ["dal", "masoor dal", "ডাল"], "kg", 130, 25],
-        ["Mustard Oil", ["oil", "mustard oil", "সরষের তেল"], "L", 180, 20],
-      ];
-      for (const [itemName, aliases, unit, price, stock] of starterCatalog) {
-        await tx.run(
-          `INSERT INTO catalog_items (shop_id, name, aliases_json, unit, price_per_unit, stock_qty, low_stock_threshold)
-           VALUES (?, ?, ?, ?, ?, ?, 10)`,
-          [shopId, itemName, JSON.stringify(aliases), unit, price, stock]
-        );
-      }
     }
 
     const ownerRes = await tx.run(
@@ -869,7 +1011,7 @@ export async function createOwnerWithShop(params: {
       action: "owner_registered",
       entityType: "owner",
       entityId: owner.id,
-      details: { claimedInitialShop: isFirstOwner },
+      details: { claimedInitialShop: false },
     });
 
     return {

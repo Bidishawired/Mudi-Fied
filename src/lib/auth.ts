@@ -92,6 +92,22 @@ function verifySignedToken(token: string): string | null {
   return crypto.timingSafeEqual(a, b) ? sessionId : null;
 }
 
+/**
+ * Validates the server-only OWNER_CLAIM_CODE in constant time using SHA-256 digests.
+ * Never returns true when OWNER_CLAIM_CODE is unset or blank on the server.
+ */
+export function verifyOwnerClaimCode(providedCode: string | null | undefined): boolean {
+  const configured = process.env.OWNER_CLAIM_CODE?.trim();
+  const candidate = providedCode?.trim();
+  if (!configured || !candidate) {
+    return false;
+  }
+
+  const expectedDigest = crypto.createHash("sha256").update(configured, "utf8").digest();
+  const providedDigest = crypto.createHash("sha256").update(candidate, "utf8").digest();
+  return crypto.timingSafeEqual(expectedDigest, providedDigest);
+}
+
 export async function createAuthSession(params: {
   role: "owner" | "customer";
   shopId: number;

@@ -14,6 +14,7 @@ import {
   UserPlus,
 } from "lucide-react";
 import { MudiLogo } from "@/components/MudiLogo";
+import { ShopLocationPicker, type ShopLocationValue } from "@/components/ShopLocationPicker";
 
 type LoginTab = "owner" | "register" | "customer";
 
@@ -55,6 +56,11 @@ function LoginFormInner() {
   const [regPassword, setRegPassword] = useState("");
   const [regPhone, setRegPhone] = useState("");
   const [regAddress, setRegAddress] = useState("");
+  const [regLocation, setRegLocation] = useState<ShopLocationValue>({
+    latitude: "",
+    longitude: "",
+    mapUrl: "",
+  });
 
   // Customer Login state
   const [custShopId, setCustShopId] = useState("1");
@@ -109,6 +115,11 @@ function LoginFormInner() {
     setNotice("");
     setLoading(true);
     try {
+      const latNum =
+        regLocation.latitude.trim() !== "" ? Number(regLocation.latitude) : null;
+      const lngNum =
+        regLocation.longitude.trim() !== "" ? Number(regLocation.longitude) : null;
+
       const res = await fetch("/api/auth/register", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -119,6 +130,9 @@ function LoginFormInner() {
           password: regPassword,
           phone: regPhone,
           address: regAddress,
+          latitude: latNum !== null && Number.isFinite(latNum) ? latNum : null,
+          longitude: lngNum !== null && Number.isFinite(lngNum) ? lngNum : null,
+          mapUrl: regLocation.mapUrl.trim() || null,
         }),
       });
       const data = await res.json();
@@ -417,6 +431,12 @@ function LoginFormInner() {
                     />
                   </div>
                 </div>
+                <ShopLocationPicker
+                  shopName={regShopName}
+                  address={regAddress}
+                  value={regLocation}
+                  onChange={setRegLocation}
+                />
                 <button
                   type="submit"
                   disabled={loading}

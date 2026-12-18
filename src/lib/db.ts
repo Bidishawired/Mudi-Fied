@@ -11,6 +11,9 @@ export interface ShopRow {
   name: string;
   phone: string;
   address: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  map_url?: string | null;
   created_at: string;
 }
 
@@ -626,6 +629,12 @@ export async function ensureSchema(): Promise<{
         await driver.run(stmt);
       }
     });
+
+    await applyMigration("004_shop_location", async () => {
+      await addColumnIfMissing(driver, "shops", "latitude", "REAL");
+      await addColumnIfMissing(driver, "shops", "longitude", "REAL");
+      await addColumnIfMissing(driver, "shops", "map_url", "TEXT");
+    });
   })();
 
   globalForDb.__khataInitKey = configKey;
@@ -695,9 +704,63 @@ export async function countOwners(): Promise<number> {
 export async function getShopById(shopId: number): Promise<ShopRow | undefined> {
   const db = await getDb();
   return db.queryOne<ShopRow>(
-    "SELECT id, name, phone, address, created_at FROM shops WHERE id = ?",
+    "SELECT id, name, phone, address, latitude, longitude, map_url, created_at FROM shops WHERE id = ?",
     [shopId]
   );
+}
+
+export async function updateShopLocationInDb(params: {
+  shopId: number;
+  phone?: string;
+  address?: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  mapUrl?: string | null;
+  actorId?: number | null;
+}): Promise<ShopRow | undefined> {
+  const db = await getDb();
+  return db.withTransaction(async (tx) => {
+    const existing = await tx.queryOne<ShopRow>(
+      "SELECT id, name, phone, address, latitude, longitude, map_url, created_at FROM shops WHERE id = ?",
+      [params.shopId]
+    );
+    if (!existing) return undefined;
+
+    await tx.run(
+      `
+      UPDATE shops
+      SET phone = ?, address = ?, latitude = ?, longitude = ?, map_url = ?
+      WHERE id = ?
+      `,
+      [
+        params.phone !== undefined ? params.phone.trim() : existing.phone,
+        params.address !== undefined ? params.address.trim() : existing.address,
+        params.latitude !== undefined ? params.latitude : existing.latitude ?? null,
+        params.longitude !== undefined ? params.longitude : existing.longitude ?? null,
+        params.mapUrl !== undefined ? params.mapUrl : existing.map_url ?? null,
+        params.shopId,
+      ]
+    );
+
+    await logAuditEvent(tx, {
+      shopId: params.shopId,
+      actorRole: "owner",
+      actorId: params.actorId ?? null,
+      action: "shop_location_updated",
+      entityType: "shop",
+      entityId: params.shopId,
+      details: {
+        address: params.address ?? existing.address,
+        latitude: params.latitude ?? existing.latitude ?? null,
+        longitude: params.longitude ?? existing.longitude ?? null,
+      },
+    });
+
+    return tx.queryOne<ShopRow>(
+      "SELECT id, name, phone, address, latitude, longitude, map_url, created_at FROM shops WHERE id = ?",
+      [params.shopId]
+    );
+  });
 }
 
 export async function getOwnerByEmail(email: string): Promise<OwnerRow | undefined> {
@@ -715,6 +778,9 @@ export async function createOwnerWithShop(params: {
   shopName: string;
   phone?: string;
   address?: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  mapUrl?: string | null;
 }): Promise<{ owner: Omit<OwnerRow, "password_hash">; shop: ShopRow }> {
   const db = await getDb();
   const existing = await getOwnerByEmail(params.email);
@@ -730,20 +796,37 @@ export async function createOwnerWithShop(params: {
     if (isFirstOwner) {
       await tx.run(
         `
-        INSERT INTO shops (id, name, phone, address)
-        VALUES (1, ?, ?, ?)
+        INSERT INTO shops (id, name, phone, address, latitude, longitude, map_url)
+        VALUES (1, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           phone = CASE WHEN excluded.phone != '' THEN excluded.phone ELSE shops.phone END,
-          address = CASE WHEN excluded.address != '' THEN excluded.address ELSE shops.address END
+          address = CASE WHEN excluded.address != '' THEN excluded.address ELSE shops.address END,
+          latitude = COALESCE(excluded.latitude, shops.latitude),
+          longitude = COALESCE(excluded.longitude, shops.longitude),
+          map_url = COALESCE(excluded.map_url, shops.map_url)
         `,
-        [params.shopName, params.phone ?? "", params.address ?? ""]
+        [
+          params.shopName,
+          params.phone ?? "",
+          params.address ?? "",
+          params.latitude ?? null,
+          params.longitude ?? null,
+          params.mapUrl ?? null,
+        ]
       );
       shopId = 1;
     } else {
       const shopRes = await tx.run(
-        `INSERT INTO shops (name, phone, address) VALUES (?, ?, ?)`,
-        [params.shopName, params.phone ?? "", params.address ?? ""]
+        `INSERT INTO shops (name, phone, address, latitude, longitude, map_url) VALUES (?, ?, ?, ?, ?, ?)`,
+        [
+          params.shopName,
+          params.phone ?? "",
+          params.address ?? "",
+          params.latitude ?? null,
+          params.longitude ?? null,
+          params.mapUrl ?? null,
+        ]
       );
       shopId = shopRes.lastInsertRowid;
 
@@ -770,7 +853,7 @@ export async function createOwnerWithShop(params: {
     );
 
     const shop = (await tx.queryOne<ShopRow>(
-      "SELECT id, name, phone, address, created_at FROM shops WHERE id = ?",
+      "SELECT id, name, phone, address, latitude, longitude, map_url, created_at FROM shops WHERE id = ?",
       [shopId]
     ))!;
 

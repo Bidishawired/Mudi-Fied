@@ -3,6 +3,7 @@ import { z } from "zod";
 import { createAuthSession, hashPassword, setSessionCookie } from "@/lib/auth";
 import { createOwnerWithShop } from "@/lib/db";
 import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
+import { isSafeGoogleMapsUrl, parseGoogleMapsCoordinates } from "@/lib/maps";
 
 const RegisterSchema = z.object({
   name: z.string().trim().min(2, "Name must be at least 2 characters.").max(80),
@@ -11,6 +12,9 @@ const RegisterSchema = z.object({
   shopName: z.string().trim().min(2, "Shop name must be at least 2 characters.").max(100),
   phone: z.string().trim().max(30).optional().default(""),
   address: z.string().trim().max(200).optional().default(""),
+  latitude: z.number().min(-90).max(90).nullable().optional(),
+  longitude: z.number().min(-180).max(180).nullable().optional(),
+  mapUrl: z.string().trim().max(500).nullable().optional(),
 });
 
 export async function POST(req: NextRequest) {
@@ -36,6 +40,34 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    let latitude = parsed.data.latitude ?? null;
+    let longitude = parsed.data.longitude ?? null;
+    let mapUrl = parsed.data.mapUrl ? parsed.data.mapUrl.trim() : null;
+
+    if (mapUrl) {
+      if (!isSafeGoogleMapsUrl(mapUrl)) {
+        const extracted = parseGoogleMapsCoordinates(mapUrl);
+        if (!extracted) {
+          return NextResponse.json(
+            {
+              error:
+                "Please enter a valid https:// Google Maps link or 'latitude, longitude' coordinates.",
+            },
+            { status: 400 }
+          );
+        }
+        latitude = extracted.latitude;
+        longitude = extracted.longitude;
+        mapUrl = `https://www.google.com/maps/search/?api=1&query=${extracted.latitude},${extracted.longitude}`;
+      } else if (latitude == null || longitude == null) {
+        const extracted = parseGoogleMapsCoordinates(mapUrl);
+        if (extracted) {
+          latitude = extracted.latitude;
+          longitude = extracted.longitude;
+        }
+      }
+    }
+
     const passwordHash = hashPassword(parsed.data.password);
     const { owner, shop } = await createOwnerWithShop({
       name: parsed.data.name,
@@ -44,6 +76,9 @@ export async function POST(req: NextRequest) {
       shopName: parsed.data.shopName,
       phone: parsed.data.phone,
       address: parsed.data.address,
+      latitude,
+      longitude,
+      mapUrl,
     });
 
     const session = await createAuthSession({

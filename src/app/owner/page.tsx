@@ -29,6 +29,7 @@ import {
 } from "lucide-react";
 import { OwnerShell } from "@/components/OwnerShell";
 import { SalesOverviewChart, type SalesPoint } from "@/components/SalesOverviewChart";
+import { ShopLocationPicker, type ShopLocationValue } from "@/components/ShopLocationPicker";
 import { ProductThumb } from "@/components/StoreIllustrations";
 import { useIsMounted } from "@/lib/use-is-mounted";
 
@@ -112,6 +113,9 @@ interface ShopMeta {
   name: string;
   phone: string;
   address: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  map_url?: string | null;
 }
 
 interface BusinessIntelligence {
@@ -272,6 +276,15 @@ export default function OwnerDashboardPage() {
   const [pinCustomerId, setPinCustomerId] = useState<number | null>(null);
   const [pinValue, setPinValue] = useState("");
 
+  // Shop Google Maps location editor
+  const [shopPhoneEdit, setShopPhoneEdit] = useState("");
+  const [shopAddressEdit, setShopAddressEdit] = useState("");
+  const [shopLocEdit, setShopLocEdit] = useState<ShopLocationValue>({
+    latitude: "",
+    longitude: "",
+    mapUrl: "",
+  });
+
   const loadDashboard = useCallback(async () => {
     setLoading(true);
     try {
@@ -288,6 +301,21 @@ export default function OwnerDashboardPage() {
       }
       setNeedsAuth(false);
       setShopMeta(data.shop || null);
+      if (data.shop) {
+        setShopPhoneEdit(data.shop.phone || "");
+        setShopAddressEdit(data.shop.address || "");
+        setShopLocEdit({
+          latitude:
+            data.shop.latitude !== null && data.shop.latitude !== undefined
+              ? String(data.shop.latitude)
+              : "",
+          longitude:
+            data.shop.longitude !== null && data.shop.longitude !== undefined
+              ? String(data.shop.longitude)
+              : "",
+          mapUrl: data.shop.map_url || "",
+        });
+      }
       setOwnerName(data.owner?.name || "");
       setToday(data.today || "");
       setStats(data.stats || null);
@@ -772,6 +800,41 @@ export default function OwnerDashboardPage() {
       setBanner({ type: "ok", text: `Khata PIN updated cleanly.` });
     } catch {
       setBanner({ type: "err", text: "Network error updating PIN." });
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleSaveShopLocation(e: React.FormEvent) {
+    e.preventDefault();
+    setBusyKey("shop-loc");
+    setBanner(null);
+    try {
+      const latNum = shopLocEdit.latitude.trim() !== "" ? Number(shopLocEdit.latitude) : null;
+      const lngNum = shopLocEdit.longitude.trim() !== "" ? Number(shopLocEdit.longitude) : null;
+      const res = await fetch("/api/shop", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          phone: shopPhoneEdit,
+          address: shopAddressEdit,
+          latitude: latNum !== null && Number.isFinite(latNum) ? latNum : null,
+          longitude: lngNum !== null && Number.isFinite(lngNum) ? lngNum : null,
+          mapUrl: shopLocEdit.mapUrl.trim() || null,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBanner({ type: "err", text: data.error || "Could not save shop location." });
+        return;
+      }
+      setShopMeta(data.shop);
+      setBanner({
+        type: "ok",
+        text: "Saved exact Google Maps shop location! Customers can now navigate straight to your store.",
+      });
+    } catch {
+      setBanner({ type: "err", text: "Network error saving shop location." });
     } finally {
       setBusyKey(null);
     }
@@ -2099,17 +2162,49 @@ export default function OwnerDashboardPage() {
         </section>
 
         {/* Account, Settings & Help */}
-        <section className="grid grid-cols-1 gap-4 md:grid-cols-3">
-          <div id="account" className="rounded-2xl border border-[#EAD9C7] bg-white p-5 shadow-xs">
-            <h3 className="text-sm font-bold text-[#292321]">Shop Account</h3>
+        <section className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+          <div id="account" className="rounded-2xl border border-[#EAD9C7] bg-white p-5 shadow-xs lg:col-span-6">
+            <h3 className="text-sm font-bold text-[#292321]">
+              Shop Account &amp; Exact Google Maps Location
+            </h3>
             <p className="mt-1 text-xs text-[#6E5F58]">
-              {shopMeta?.name || "Mudi-Fied Kirana"} · Shop #{shopMeta?.id ?? 1}
-              {shopMeta?.address ? ` · ${shopMeta.address}` : ""}. Memory spaces grouped under{" "}
-              <code>shop_{shopMeta?.id ?? 1}_cust_*</code>.
+              {shopMeta?.name || "Mudi-Fied Kirana"} · Shop #{shopMeta?.id ?? 1}. Memory spaces
+              grouped under <code>shop_{shopMeta?.id ?? 1}_cust_*</code>.
             </p>
+            <form onSubmit={handleSaveShopLocation} className="mt-3 space-y-2.5">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <input
+                  type="text"
+                  value={shopPhoneEdit}
+                  onChange={(e) => setShopPhoneEdit(e.target.value)}
+                  placeholder="Shop Phone"
+                  className="rounded-xl border border-[#EAD9C7] bg-[#FFF8EF]/50 px-3 py-1.5 text-xs"
+                />
+                <input
+                  type="text"
+                  value={shopAddressEdit}
+                  onChange={(e) => setShopAddressEdit(e.target.value)}
+                  placeholder="Full Street / Area Address"
+                  className="rounded-xl border border-[#EAD9C7] bg-[#FFF8EF]/50 px-3 py-1.5 text-xs"
+                />
+              </div>
+              <ShopLocationPicker
+                shopName={shopMeta?.name}
+                address={shopAddressEdit}
+                value={shopLocEdit}
+                onChange={setShopLocEdit}
+              />
+              <button
+                type="submit"
+                disabled={busyKey === "shop-loc"}
+                className="rounded-full bg-[#8F251F] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#741C17] disabled:opacity-50"
+              >
+                {busyKey === "shop-loc" ? "Saving Location..." : "Save Shop Map Location"}
+              </button>
+            </form>
           </div>
 
-          <div id="settings" className="rounded-2xl border border-[#EAD9C7] bg-white p-5 shadow-xs">
+          <div id="settings" className="rounded-2xl border border-[#EAD9C7] bg-white p-5 shadow-xs lg:col-span-3">
             <h3 className="flex items-center gap-1.5 text-sm font-bold text-[#292321]">
               <ShieldAlert className="h-4 w-4 text-[#8F251F]" />
               <span>Privacy &amp; Memory Reset</span>
@@ -2128,7 +2223,7 @@ export default function OwnerDashboardPage() {
             </button>
           </div>
 
-          <div id="help" className="rounded-2xl border border-[#EAD9C7] bg-white p-5 shadow-xs">
+          <div id="help" className="rounded-2xl border border-[#EAD9C7] bg-white p-5 shadow-xs lg:col-span-3">
             <h3 className="text-sm font-bold text-[#292321]">Help &amp; Support</h3>
             <p className="mt-1 text-xs text-[#6E5F58]">
               Need help with Digital Khata? Call +91 90000 00000 or manage orders in{" "}

@@ -514,3 +514,77 @@ test("5. AI & Geniffy: schema validation, multilingual intents, fallback on miss
   assert.equal(correctFallback.ok, false);
   assert.equal(forgetFallback.ok, false);
 });
+
+test("6. Google Maps Shop Location: coordinate extraction, XSS guard, owner update & public storefront view", async () => {
+  const { buildShopMapLinks, isSafeGoogleMapsUrl, parseGoogleMapsCoordinates } = await import(
+    "../src/lib/maps"
+  );
+  const shopRoute = await import("../src/app/api/shop/route");
+  const catalogRoute = await import("../src/app/api/catalog/route");
+
+  const extracted = parseGoogleMapsCoordinates(
+    "https://www.google.com/maps/place/Gariahat/@22.5186,88.3658,17z"
+  );
+  assert.deepEqual(extracted, { latitude: 22.5186, longitude: 88.3658 });
+  assert.equal(isSafeGoogleMapsUrl("javascript:alert(1)"), false);
+  assert.equal(isSafeGoogleMapsUrl("https://evil.example.com/maps"), false);
+  assert.equal(
+    isSafeGoogleMapsUrl("https://maps.google.com/?q=22.5186,88.3658"),
+    true
+  );
+
+  // Unauthenticated / customer sessions cannot update shop location
+  const unauthShop = await shopRoute.PATCH(
+    makeReq("http://localhost/api/shop", {
+      method: "PATCH",
+      body: { latitude: 22.5186, longitude: 88.3658 },
+    })
+  );
+  assert.equal(unauthShop.status, 401);
+
+  // Unsafe URL rejected
+  const unsafePatch = await shopRoute.PATCH(
+    makeReq("http://localhost/api/shop", {
+      method: "PATCH",
+      cookie: owner1Cookie,
+      body: { mapUrl: "javascript:alert(1)" },
+    })
+  );
+  assert.equal(unsafePatch.status, 400);
+
+  // Owner updates Shop #1 exact coordinates + address
+  const okPatch = await shopRoute.PATCH(
+    makeReq("http://localhost/api/shop", {
+      method: "PATCH",
+      cookie: owner1Cookie,
+      body: {
+        address: "Gariahat Road, Kolkata 700019",
+        mapUrl: "https://www.google.com/maps/@22.5186,88.3658,17z",
+      },
+    })
+  );
+  assert.equal(okPatch.status, 200);
+  const okJson = await okPatch.json();
+  assert.equal(okJson.shop.latitude, 22.5186);
+  assert.equal(okJson.shop.longitude, 88.3658);
+
+  // Public storefront catalog returns exact coordinates & safe map directions link
+  const catRes = await catalogRoute.GET(
+    makeReq(`http://localhost/api/catalog?shopId=${shop1Id}`)
+  );
+  assert.equal(catRes.status, 200);
+  const catJson = await catRes.json();
+  assert.equal(catJson.shop.latitude, 22.5186);
+  assert.equal(catJson.shop.longitude, 88.3658);
+
+  const links = buildShopMapLinks({
+    shopName: catJson.shop.name,
+    address: catJson.shop.address,
+    latitude: catJson.shop.latitude,
+    longitude: catJson.shop.longitude,
+    mapUrl: catJson.shop.map_url,
+  });
+  assert.equal(links.hasExactPin, true);
+  assert.match(links.embedUrl || "", /22\.5186%2C88\.3658/);
+  assert.match(links.directionsUrl || "", /22\.5186%2C88\.3658/);
+});

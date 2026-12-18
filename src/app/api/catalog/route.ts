@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getCatalogItems } from "@/lib/db";
+import { getCatalogItems, getShopById } from "@/lib/db";
 
 export async function GET(req: NextRequest) {
   const shopId = Number(req.nextUrl.searchParams.get("shopId") ?? "1");
@@ -7,8 +7,24 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "Valid shopId is required." }, { status: 400 });
   }
 
+  const [catalog, shop] = await Promise.all([
+    getCatalogItems(shopId),
+    getShopById(shopId),
+  ]);
+
   return NextResponse.json({
     shopId,
-    catalog: await getCatalogItems(shopId),
+    shop: shop
+      ? {
+          id: shop.id,
+          name: shop.name,
+          phone: shop.phone,
+          address: shop.address,
+          latitude: shop.latitude ?? null,
+          longitude: shop.longitude ?? null,
+          map_url: shop.map_url ?? null,
+        }
+      : null,
+    catalog,
   });
 }

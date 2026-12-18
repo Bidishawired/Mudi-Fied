@@ -8,14 +8,18 @@ import {
   CalendarClock,
   CheckCircle2,
   CreditCard,
+  ExternalLink,
   LogOut,
+  MapPin,
   MessageCircle,
+  Navigation,
   PackageCheck,
   ReceiptIndianRupee,
   ShoppingBag,
   Wallet,
 } from "lucide-react";
 import { MudiLogo } from "@/components/MudiLogo";
+import { buildShopMapLinks } from "@/lib/maps";
 import type { OrderItem, PaymentRow, PromiseRow } from "@/lib/db";
 
 interface PortalOrder {
@@ -50,7 +54,14 @@ interface PortalPayload {
 export default function CustomerAccountPage() {
   const router = useRouter();
   const [data, setData] = useState<PortalPayload | null>(null);
-  const [shopName, setShopName] = useState<string>("Mudi-Fied Shop");
+  const [shopInfo, setShopInfo] = useState<{
+    name: string;
+    address?: string;
+    phone?: string;
+    latitude?: number | null;
+    longitude?: number | null;
+    map_url?: string | null;
+  }>({ name: "Mudi-Fied Shop" });
   const [loading, setLoading] = useState(true);
   const [unauthenticated, setUnauthenticated] = useState(false);
   const [error, setError] = useState("");
@@ -69,7 +80,7 @@ export default function CustomerAccountPage() {
           return;
         }
         if (meData.shop?.name) {
-          setShopName(meData.shop.name);
+          setShopInfo(meData.shop);
         }
 
         const query =
@@ -197,7 +208,7 @@ export default function CustomerAccountPage() {
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
                   <p className="text-xs font-medium uppercase tracking-wider text-[#FCEBDD]/80">
-                    {shopName} · Digital Khata
+                    {shopInfo.name} · Digital Khata
                   </p>
                   <h1 className="mt-1 text-2xl font-bold sm:text-3xl">
                     নমস্কার, {data.customer.name}
@@ -205,6 +216,38 @@ export default function CustomerAccountPage() {
                   <p className="mt-1 text-xs text-[#FCEBDD]/90">
                     Phone: {data.customer.phone} · Language: {data.customer.language.toUpperCase()}
                   </p>
+                  {(() => {
+                    const shopMap = buildShopMapLinks({
+                      shopName: shopInfo.name,
+                      address: shopInfo.address,
+                      latitude: shopInfo.latitude,
+                      longitude: shopInfo.longitude,
+                      mapUrl: shopInfo.map_url,
+                    });
+                    if (!shopMap.hasLocation && !shopInfo.address) return null;
+                    return (
+                      <div className="mt-2.5 flex flex-wrap items-center gap-2 text-xs">
+                        {shopInfo.address && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-white/10 px-2.5 py-1 text-[#FCEBDD]">
+                            <MapPin className="h-3 w-3" />
+                            <span>{shopInfo.address}</span>
+                          </span>
+                        )}
+                        {shopMap.directionsUrl && (
+                          <a
+                            href={shopMap.directionsUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 rounded-full bg-[#FFF8EF] px-3 py-1 font-semibold text-[#8F251F] hover:bg-[#FCEBDD]"
+                          >
+                            <Navigation className="h-3 w-3" />
+                            <span>Google Maps Directions</span>
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
                 <div className="rounded-2xl bg-white/15 px-5 py-3 text-right">
                   <div className="text-xs text-[#FCEBDD]/85">Outstanding Balance</div>

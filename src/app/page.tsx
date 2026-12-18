@@ -6,10 +6,12 @@ import {
   ArrowRight,
   CheckCircle2,
   Clock,
+  ExternalLink,
   LayoutGrid,
   MapPin,
   Menu,
   MessageCircle,
+  Navigation,
   Phone,
   Search,
   ShoppingBag,
@@ -23,6 +25,7 @@ import {
   KiranaShopIllustration,
   ProductThumb,
 } from "@/components/StoreIllustrations";
+import { buildShopMapLinks } from "@/lib/maps";
 import { useIsMounted } from "@/lib/use-is-mounted";
 
 interface CatalogItem {
@@ -32,6 +35,16 @@ interface CatalogItem {
   aliases_json: string;
   unit: string;
   price_per_unit: number;
+}
+
+interface PublicShop {
+  id: number;
+  name: string;
+  phone: string;
+  address: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  map_url?: string | null;
 }
 
 const CATEGORIES = [
@@ -44,6 +57,7 @@ const CATEGORIES = [
 
 export default function CustomerStorefrontPage() {
   const [catalog, setCatalog] = useState<CatalogItem[]>([]);
+  const [shop, setShop] = useState<PublicShop | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
@@ -53,12 +67,19 @@ export default function CustomerStorefrontPage() {
 
   useEffect(() => {
     let active = true;
+    const params = new URLSearchParams(window.location.search);
+    const requestedShopId = Number(params.get("shopId"));
+    const targetShopId =
+      Number.isInteger(requestedShopId) && requestedShopId > 0 ? requestedShopId : 1;
     (async () => {
       try {
-        const res = await fetch("/api/catalog?shopId=1");
+        const res = await fetch(`/api/catalog?shopId=${targetShopId}`);
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "Could not load catalog.");
-        if (active) setCatalog(data.catalog || []);
+        if (active) {
+          setCatalog(data.catalog || []);
+          setShop(data.shop || null);
+        }
       } catch (err) {
         if (active) {
           setError(err instanceof Error ? err.message : "Failed to load products.");
@@ -477,21 +498,69 @@ export default function CustomerStorefrontPage() {
             id="contact"
             className="rounded-2xl border border-[#EAD9C7] bg-white p-6 shadow-xs"
           >
-            <h2 className="text-lg font-bold text-[#292321]">Visit or Call the Shop</h2>
-            <div className="mt-3 space-y-2.5 text-sm text-[#6E5F58]">
-              <div className="flex items-center gap-2.5">
-                <MapPin className="h-4 w-4 text-[#8F251F]" />
-                <span>Sector I, Salt Lake, Kolkata 700064 (Test Storefront)</span>
-              </div>
-              <div className="flex items-center gap-2.5">
-                <Phone className="h-4 w-4 text-[#8F251F]" />
-                <span>+91 90000 00000 (WhatsApp &amp; Phone Orders)</span>
-              </div>
-              <div className="flex items-center gap-2.5">
-                <Clock className="h-4 w-4 text-[#8F251F]" />
-                <span>Open daily · 7:00 AM – 10:00 PM IST</span>
-              </div>
-            </div>
+            {(() => {
+              const displayName = shop?.name || "Mudi-Fied Kirana";
+              const displayAddress =
+                shop?.address?.trim() || "Sector I, Salt Lake, Kolkata 700064";
+              const displayPhone =
+                shop?.phone?.trim() || "+91 90000 00000 (WhatsApp & Phone Orders)";
+              const mapLinks = buildShopMapLinks({
+                shopName: displayName,
+                address: displayAddress,
+                latitude: shop?.latitude ?? null,
+                longitude: shop?.longitude ?? null,
+                mapUrl: shop?.map_url ?? null,
+              });
+
+              return (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="text-lg font-bold text-[#292321]">
+                      Visit or Call {displayName}
+                    </h2>
+                    {mapLinks.directionsUrl && (
+                      <a
+                        href={mapLinks.directionsUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 rounded-full bg-[#47765A] px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-[#3A634A]"
+                      >
+                        <Navigation className="h-3.5 w-3.5" />
+                        <span>Get Directions</span>
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    )}
+                  </div>
+
+                  <div className="mt-3 space-y-2 text-sm text-[#6E5F58]">
+                    <div className="flex items-start gap-2.5">
+                      <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-[#8F251F]" />
+                      <span>{displayAddress}</span>
+                    </div>
+                    <div className="flex items-center gap-2.5">
+                      <Phone className="h-4 w-4 shrink-0 text-[#8F251F]" />
+                      <span>{displayPhone}</span>
+                    </div>
+                    <div className="flex items-center gap-2.5">
+                      <Clock className="h-4 w-4 shrink-0 text-[#8F251F]" />
+                      <span>Open daily · 7:00 AM – 10:00 PM IST</span>
+                    </div>
+                  </div>
+
+                  {mapLinks.embedUrl && (
+                    <div className="mt-4 overflow-hidden rounded-2xl border border-[#EAD9C7] bg-[#FFF8EF]">
+                      <iframe
+                        title={`${displayName} Google Maps Location`}
+                        src={mapLinks.embedUrl}
+                        className="h-52 w-full border-0"
+                        loading="lazy"
+                        referrerPolicy="no-referrer-when-downgrade"
+                      />
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </div>
         </section>
       </main>

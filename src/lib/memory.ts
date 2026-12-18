@@ -447,9 +447,8 @@ export async function forget(
   customerId?: number | string,
   memoryId?: number
 ): Promise<ForgetResult> {
-  const client = getGeniffyClient();
-
   try {
+    const client = getGeniffyClient();
     if (
       customerId !== undefined &&
       customerId !== null &&

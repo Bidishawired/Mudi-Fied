@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import {
+  AlertTriangle,
   ArrowRight,
   BarChart3,
   Bell,
@@ -12,18 +13,24 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Copy,
+  KeyRound,
+  MessageSquarePlus,
+  PackagePlus,
   RefreshCw,
   Scale,
   ShieldAlert,
   ShoppingCart,
+  Sparkles,
   Trash2,
   Truck,
+  UserPlus,
   Users,
   X,
 } from "lucide-react";
 import { OwnerShell } from "@/components/OwnerShell";
 import { SalesOverviewChart, type SalesPoint } from "@/components/SalesOverviewChart";
 import { ProductThumb } from "@/components/StoreIllustrations";
+import { useIsMounted } from "@/lib/use-is-mounted";
 
 type Language = "en" | "bn" | "hinglish";
 
@@ -43,6 +50,7 @@ interface OrderRecord {
   customer_language: Language;
   customer_due: number;
   total: number;
+  discount?: number;
   status: "draft" | "confirmed" | "delivered";
   deliver_on: string | null;
   created_at: string;
@@ -95,6 +103,63 @@ interface CatalogItem {
   name: string;
   unit: string;
   price_per_unit: number;
+  stock_qty: number;
+  low_stock_threshold: number;
+}
+
+interface ShopMeta {
+  id: number;
+  name: string;
+  phone: string;
+  address: string;
+}
+
+interface BusinessIntelligence {
+  stats: DashboardStats & {
+    yesterdaySales?: number;
+    totalPaymentsToday?: number;
+    ordersToday?: number;
+    lowStockCount?: number;
+  };
+  topSellingProducts: Array<{
+    name: string;
+    unit: string;
+    qtySold: number;
+    revenue: number;
+    orderCount: number;
+  }>;
+  frequentCustomers: Array<{
+    customerId: number;
+    name: string;
+    phone: string;
+    orderCount: number;
+    totalSpent: number;
+    due: number;
+  }>;
+  lowStockItems: CatalogItem[];
+  recentTransactions: Array<{
+    id: string;
+    type: "order" | "payment";
+    customerId: number;
+    customerName: string;
+    amount: number;
+    detail: string;
+    createdAt: string;
+  }>;
+  hasEnoughDataForTrend: boolean;
+}
+
+interface WhatsAppPreviewState {
+  matchedCustomer: { id: number; name: string; phone: string; language: Language } | null;
+  customerHint: string;
+  deliverOn: string;
+  items: OrderItem[];
+  total: number;
+  hasUnpricedItems: boolean;
+  needsClarification: boolean;
+  question: string;
+  confirmationText: string;
+  draftOrder?: { id: number; total: number } | null;
 }
 
 interface DashboardStats {
@@ -152,9 +217,13 @@ function statusPill(status: OrderRecord["status"]) {
 }
 
 export default function OwnerDashboardPage() {
-  const [mounted, setMounted] = useState(false);
+  const mounted = useIsMounted();
+  const [needsAuth, setNeedsAuth] = useState(false);
+  const [shopMeta, setShopMeta] = useState<ShopMeta | null>(null);
+  const [ownerName, setOwnerName] = useState<string>("");
   const [today, setToday] = useState("");
   const [stats, setStats] = useState<DashboardStats | null>(null);
+  const [bi, setBi] = useState<BusinessIntelligence | null>(null);
   const [recentOrders, setRecentOrders] = useState<OrderRecord[]>([]);
   const [drafts, setDrafts] = useState<OrderRecord[]>([]);
   const [deliveries, setDeliveries] = useState<DeliveryOrder[]>([]);
@@ -167,7 +236,7 @@ export default function OwnerDashboardPage() {
   const [draftEdits, setDraftEdits] = useState<
     Record<
       number,
-      { total: string; deliverOn: string; paidNow: string; promiseDate: string; promiseNote: string }
+      { discount: string; deliverOn: string; paidNow: string; promiseDate: string; promiseNote: string }
     >
   >({});
   const [payAmounts, setPayAmounts] = useState<Record<number, string>>({});
@@ -175,21 +244,54 @@ export default function OwnerDashboardPage() {
   const [memoryLoading, setMemoryLoading] = useState(false);
   const [reminderPanel, setReminderPanel] = useState<ReminderState | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [scaleCustomer, setScaleCustomer] = useState("Rina");
+  const [scaleCustomer, setScaleCustomer] = useState("");
   const [scaleItem, setScaleItem] = useState("Atta");
   const [scaleKg, setScaleKg] = useState("2.5");
+
+  // WhatsApp Assistant state
+  const [waMessage, setWaMessage] = useState("");
+  const [waCustomerId, setWaCustomerId] = useState<string>("");
+  const [waPreview, setWaPreview] = useState<WhatsAppPreviewState | null>(null);
+  const [waCopied, setWaCopied] = useState(false);
+
+  // Daily AI Summary state
+  const [dailySummary, setDailySummary] = useState<{ text: string; usedAi: boolean } | null>(null);
+
+  // Inventory stock edits + add product
+  const [stockEdits, setStockEdits] = useState<Record<number, string>>({});
+  const [newProdName, setNewProdName] = useState("");
+  const [newProdUnit, setNewProdUnit] = useState("kg");
+  const [newProdPrice, setNewProdPrice] = useState("");
+  const [newProdStock, setNewProdStock] = useState("50");
+
+  // Add customer / Set PIN
+  const [newCustName, setNewCustName] = useState("");
+  const [newCustPhone, setNewCustPhone] = useState("");
+  const [newCustLang, setNewCustLang] = useState<Language>("en");
+  const [newCustPin, setNewCustPin] = useState("");
+  const [pinCustomerId, setPinCustomerId] = useState<number | null>(null);
+  const [pinValue, setPinValue] = useState("");
 
   const loadDashboard = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch("/api/owner?shopId=1");
+      const res = await fetch("/api/owner");
+      if (res.status === 401 || res.status === 403) {
+        setNeedsAuth(true);
+        setLoading(false);
+        return;
+      }
       const data = await res.json();
       if (!res.ok) {
         setBanner({ type: "err", text: data.error || "Failed to load dashboard." });
         return;
       }
+      setNeedsAuth(false);
+      setShopMeta(data.shop || null);
+      setOwnerName(data.owner?.name || "");
       setToday(data.today || "");
       setStats(data.stats || null);
+      setBi(data.businessIntelligence || null);
       setRecentOrders((data.allOrders || []).slice(0, 4));
       setDrafts(data.drafts || []);
       setDeliveries(data.deliveries || []);
@@ -197,12 +299,23 @@ export default function OwnerDashboardPage() {
       setCustomers(data.customers || []);
       setCatalog(data.catalog || []);
 
+      if (data.customers?.length) {
+        setScaleCustomer((prev) => prev || data.customers[0].name);
+      }
+      setStockEdits((prev) => {
+        const next = { ...prev };
+        for (const item of data.catalog || []) {
+          next[item.id] = String(item.stock_qty ?? 0);
+        }
+        return next;
+      });
+
       setDraftEdits((prev) => {
         const next = { ...prev };
         for (const d of data.drafts || []) {
           if (!next[d.id]) {
             next[d.id] = {
-              total: String(d.total ?? 0),
+              discount: String(d.discount ?? 0),
               deliverOn: d.deliver_on || data.today,
               paidNow: "0",
               promiseDate: "",
@@ -220,13 +333,14 @@ export default function OwnerDashboardPage() {
   }, []);
 
   useEffect(() => {
-    setMounted(true);
-    loadDashboard();
+    queueMicrotask(() => {
+      void loadDashboard();
+    });
   }, [loadDashboard]);
 
   async function confirmDraft(draft: OrderRecord) {
     const edit = draftEdits[draft.id];
-    const total = Number(edit?.total ?? draft.total);
+    const discount = Number(edit?.discount ?? 0);
     const paidAmount = Number(edit?.paidNow ?? 0);
     const deliverOn = edit?.deliverOn || today;
     const promiseDate = edit?.promiseDate?.trim();
@@ -239,7 +353,7 @@ export default function OwnerDashboardPage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          total: Number.isFinite(total) ? total : draft.total,
+          discount: Number.isFinite(discount) && discount >= 0 ? discount : 0,
           deliverOn,
           paidAmount: Number.isFinite(paidAmount) && paidAmount > 0 ? paidAmount : 0,
           paymentPromise:
@@ -254,7 +368,7 @@ export default function OwnerDashboardPage() {
       const warn = data.memoryWarning ? ` (Memory notice: ${data.memoryWarning})` : "";
       setBanner({
         type: "ok",
-        text: `Confirmed Order #${draft.id} for ${draft.customer_name}. Remaining due: ₹${data.dueAfter}.${warn}`,
+        text: `Confirmed Order #${draft.id} for ${draft.customer_name}. Server Total: ₹${data.order?.total ?? draft.total}. Remaining due: ₹${data.dueAfter}.${warn}`,
       });
       await loadDashboard();
     } catch {
@@ -300,7 +414,11 @@ export default function OwnerDashboardPage() {
       const res = await fetch("/api/payments", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ customerId, amount }),
+        body: JSON.stringify({
+          customerId,
+          amount,
+          idempotencyKey: `pay_${crypto.randomUUID()}`,
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -358,7 +476,7 @@ export default function OwnerDashboardPage() {
       briefing: "Loading memory...",
     });
     try {
-      const res = await fetch(`/api/memory?shopId=${customer.shop_id}&customerId=${customer.id}`);
+      const res = await fetch(`/api/memory?customerId=${customer.id}`);
       const data = await res.json();
       setMemoryPanel({
         customerId: customer.id,
@@ -390,7 +508,7 @@ export default function OwnerDashboardPage() {
       const res = await fetch("/api/memory", {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(customerId ? { shopId: 1, customerId } : { shopId: 1 }),
+        body: JSON.stringify(customerId ? { customerId } : {}),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -425,7 +543,6 @@ export default function OwnerDashboardPage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          shopId: 1,
           customer: scaleCustomer,
           item: scaleItem,
           kg,
@@ -443,6 +560,218 @@ export default function OwnerDashboardPage() {
       await loadDashboard();
     } catch {
       setBanner({ type: "err", text: "Network error calling /api/scale." });
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleDeleteSingleMemory(customerId: number, memoryId: number) {
+    setBusyKey(`forget-mem-${memoryId}`);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/memory", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ customerId, memoryId }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBanner({ type: "err", text: data.error || "Could not remove memory entry." });
+        return;
+      }
+      setMemoryPanel((prev) =>
+        prev && prev.customerId === customerId
+          ? { ...prev, memories: (prev.memories || []).filter((m) => m.id !== memoryId) }
+          : prev
+      );
+      setBanner({ type: "ok", text: `Deleted memory #${memoryId}.` });
+    } catch {
+      setBanner({ type: "err", text: "Network error deleting memory." });
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function runWhatsAppAssistant(createDraft: boolean) {
+    if (!waMessage.trim()) return;
+    setBusyKey(createDraft ? "wa-draft" : "wa-parse");
+    setBanner(null);
+    setWaCopied(false);
+    try {
+      const chosenCustomerId = waCustomerId
+        ? Number(waCustomerId)
+        : waPreview?.matchedCustomer?.id ?? null;
+      const res = await fetch("/api/assistant/whatsapp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: waMessage,
+          customerId: chosenCustomerId,
+          createDraft,
+          idempotencyKey: createDraft ? `wa_${crypto.randomUUID()}` : undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBanner({ type: "err", text: data.error || "WhatsApp parser failed." });
+        return;
+      }
+      setWaPreview(data);
+      if (data.matchedCustomer?.id && !waCustomerId) {
+        setWaCustomerId(String(data.matchedCustomer.id));
+      }
+      if (createDraft && data.draftOrder) {
+        setBanner({
+          type: "ok",
+          text: `Created Draft #${data.draftOrder.id} (₹${data.draftOrder.total}) from WhatsApp paste. Review below to approve.`,
+        });
+        await loadDashboard();
+      }
+    } catch {
+      setBanner({ type: "err", text: "Network error calling WhatsApp Assistant." });
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function generateDailySummary() {
+    setBusyKey("ai-summary");
+    setBanner(null);
+    try {
+      const res = await fetch("/api/assistant/daily-summary", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) {
+        setBanner({ type: "err", text: data.error || "Could not generate summary." });
+        return;
+      }
+      setDailySummary({ text: data.summary, usedAi: Boolean(data.usedAi) });
+    } catch {
+      setBanner({ type: "err", text: "Failed to generate daily summary." });
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function saveStock(item: CatalogItem) {
+    const qty = Number(stockEdits[item.id]);
+    if (!Number.isFinite(qty) || qty < 0) {
+      setBanner({ type: "err", text: `Enter a valid non-negative stock for ${item.name}.` });
+      return;
+    }
+    setBusyKey(`stock-${item.id}`);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/inventory", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ itemId: item.id, stockQty: qty }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBanner({ type: "err", text: data.error || "Failed to update stock." });
+        return;
+      }
+      setBanner({ type: "ok", text: `Updated ${item.name} stock to ${qty} ${item.unit}.` });
+      await loadDashboard();
+    } catch {
+      setBanner({ type: "err", text: "Network error updating stock." });
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleAddProduct(e: React.FormEvent) {
+    e.preventDefault();
+    const pricePerUnit = Number(newProdPrice);
+    const stockQty = Number(newProdStock);
+    if (!newProdName.trim() || !Number.isFinite(pricePerUnit) || pricePerUnit < 0) {
+      setBanner({ type: "err", text: "Enter valid product name and price." });
+      return;
+    }
+    setBusyKey("add-prod");
+    setBanner(null);
+    try {
+      const res = await fetch("/api/inventory", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: newProdName.trim(),
+          unit: newProdUnit.trim() || "kg",
+          pricePerUnit,
+          stockQty: Number.isFinite(stockQty) && stockQty >= 0 ? stockQty : 50,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBanner({ type: "err", text: data.error || "Could not add product." });
+        return;
+      }
+      setNewProdName("");
+      setNewProdPrice("");
+      setBanner({ type: "ok", text: `Added ${data.item.name} (₹${data.item.price_per_unit}/${data.item.unit}).` });
+      await loadDashboard();
+    } catch {
+      setBanner({ type: "err", text: "Network error adding product." });
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleAddCustomer(e: React.FormEvent) {
+    e.preventDefault();
+    setBusyKey("add-cust");
+    setBanner(null);
+    try {
+      const res = await fetch("/api/customers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: newCustName.trim(),
+          phone: newCustPhone.trim(),
+          language: newCustLang,
+          ...(newCustPin.trim().length >= 4 ? { pin: newCustPin.trim() } : {}),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBanner({ type: "err", text: data.error || "Failed to add customer." });
+        return;
+      }
+      setNewCustName("");
+      setNewCustPhone("");
+      setNewCustPin("");
+      setBanner({ type: "ok", text: `Customer ${data.customer.name} added.` });
+      await loadDashboard();
+    } catch {
+      setBanner({ type: "err", text: "Network error creating customer." });
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleSavePin(customerId: number) {
+    if (pinValue.trim().length < 4) {
+      setBanner({ type: "err", text: "PIN must be at least 4 characters." });
+      return;
+    }
+    setBusyKey(`pin-${customerId}`);
+    setBanner(null);
+    try {
+      const res = await fetch("/api/customers", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ customerId, pin: pinValue.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setBanner({ type: "err", text: data.error || "Could not update Khata PIN." });
+        return;
+      }
+      setPinCustomerId(null);
+      setPinValue("");
+      setBanner({ type: "ok", text: `Khata PIN updated cleanly.` });
+    } catch {
+      setBanner({ type: "err", text: "Network error updating PIN." });
     } finally {
       setBusyKey(null);
     }
@@ -480,6 +809,13 @@ export default function OwnerDashboardPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            {shopMeta && (
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-[#EAD9C7] bg-[#FCEBDD]/70 px-3.5 py-2 text-xs font-semibold text-[#8F251F]">
+                <span>{shopMeta.name}</span>
+                <span className="text-[#6E5F58]">· #{shopMeta.id}</span>
+              </div>
+            )}
+
             <div className="inline-flex items-center gap-2 rounded-full border border-[#EAD9C7] bg-white px-3.5 py-2 text-xs font-semibold text-[#292321] shadow-xs">
               <Calendar className="h-3.5 w-3.5 text-[#8F251F]" />
               <span>{displayDate}</span>
@@ -495,10 +831,39 @@ export default function OwnerDashboardPage() {
             </button>
 
             <div className="flex h-9 w-9 items-center justify-center rounded-full bg-[#8F251F] text-xs font-bold text-[#FFF8EF] shadow-xs">
-              DB
+              {ownerName ? ownerName.slice(0, 2).toUpperCase() : "DB"}
             </div>
           </div>
         </div>
+
+        {needsAuth ? (
+          <section className="rounded-3xl border border-[#EAD9C7] bg-white p-8 text-center shadow-xs">
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#FCEBDD] text-[#8F251F]">
+              <ShieldAlert className="h-6 w-6" />
+            </div>
+            <h2 className="mt-4 text-xl font-bold text-[#292321]">
+              Owner Authentication Required
+            </h2>
+            <p className="mt-2 text-sm text-[#6E5F58]">
+              Sign in with your shop owner account (or register your shop) to access your multi-shop isolated Khata ledger, orders, and inventory.
+            </p>
+            <div className="mt-5 flex flex-wrap justify-center gap-3">
+              <Link
+                href="/login?next=/owner"
+                className="rounded-full bg-[#8F251F] px-6 py-2.5 text-sm font-semibold text-white hover:bg-[#741C17]"
+              >
+                Owner Sign In / Register
+              </Link>
+              <Link
+                href="/"
+                className="rounded-full border border-[#EAD9C7] bg-white px-5 py-2.5 text-sm font-semibold text-[#292321]"
+              >
+                Back to Storefront
+              </Link>
+            </div>
+          </section>
+        ) : (
+        <>
 
         {banner && (
           <div
@@ -666,6 +1031,214 @@ export default function OwnerDashboardPage() {
           </a>
         </section>
 
+        {/* Daily Business Intelligence + Smart WhatsApp Order Assistant */}
+        <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+          {/* Daily Business Intelligence & AI Summary */}
+          <div className="rounded-2xl border border-[#EAD9C7] bg-white p-5 shadow-xs lg:col-span-6">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Sparkles className="h-5 w-5 text-[#D99A3D]" />
+                <h2 className="text-base font-bold text-[#292321]">
+                  Daily Business Intelligence
+                </h2>
+              </div>
+              <button
+                type="button"
+                disabled={busyKey === "ai-summary"}
+                onClick={generateDailySummary}
+                className="inline-flex items-center gap-1.5 rounded-full bg-[#8F251F] px-3.5 py-1.5 text-xs font-semibold text-[#FFF8EF] transition hover:bg-[#741C17] disabled:opacity-50"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>{busyKey === "ai-summary" ? "Summarizing..." : "AI Daily Summary"}</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+              <div className="rounded-xl border border-[#EAD9C7] bg-[#FFF8EF]/70 p-3">
+                <div className="text-[11px] font-medium text-[#6E5F58]">Payments Today</div>
+                <div className="mt-1 text-lg font-extrabold text-[#47765A]">
+                  ₹{bi?.stats.totalPaymentsToday ?? 0}
+                </div>
+              </div>
+              <div className="rounded-xl border border-[#EAD9C7] bg-[#FFF8EF]/70 p-3">
+                <div className="text-[11px] font-medium text-[#6E5F58]">Orders Today</div>
+                <div className="mt-1 text-lg font-extrabold text-[#292321]">
+                  {bi?.stats.ordersToday ?? 0}
+                </div>
+              </div>
+              <div className="col-span-2 rounded-xl border border-[#EAD9C7] bg-[#FFF8EF]/70 p-3 sm:col-span-1">
+                <div className="text-[11px] font-medium text-[#6E5F58]">Low Stock Alerts</div>
+                <div className="mt-1 text-lg font-extrabold text-[#8F251F]">
+                  {bi?.lowStockItems.length ?? 0}
+                </div>
+              </div>
+            </div>
+
+            {dailySummary && (
+              <div className="mt-3 rounded-xl border border-[#D4E6D9] bg-[#E8F2EB]/70 p-3.5 text-xs text-[#234732]">
+                <div className="mb-1 flex items-center justify-between font-bold">
+                  <span>
+                    {dailySummary.usedAi ? "Gemini Grounded Summary" : "Offline DB Summary"}
+                  </span>
+                  <span className="text-[10px] font-normal text-[#47765A]">
+                    Verified SQL figures only
+                  </span>
+                </div>
+                <p className="whitespace-pre-wrap leading-relaxed">{dailySummary.text}</p>
+              </div>
+            )}
+
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="rounded-xl border border-[#EAD9C7] bg-[#FFF8EF]/50 p-3">
+                <div className="text-xs font-bold text-[#292321]">Top Selling Items</div>
+                {bi && bi.topSellingProducts.length > 0 ? (
+                  <ul className="mt-1.5 space-y-1 text-xs text-[#5E4A44]">
+                    {bi.topSellingProducts.slice(0, 4).map((p) => (
+                      <li key={p.name} className="flex justify-between">
+                        <span className="truncate">{p.name}</span>
+                        <span className="font-semibold text-[#8F251F]">
+                          {p.qtySold} {p.unit}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="mt-1 text-xs text-[#8C7A72]">No confirmed sales yet.</p>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-[#EAD9C7] bg-[#FFF8EF]/50 p-3">
+                <div className="text-xs font-bold text-[#292321]">Frequent Customers</div>
+                {bi && bi.frequentCustomers.length > 0 ? (
+                  <ul className="mt-1.5 space-y-1 text-xs text-[#5E4A44]">
+                    {bi.frequentCustomers.slice(0, 4).map((fc) => (
+                      <li key={fc.customerId} className="flex justify-between">
+                        <span className="truncate">{fc.name}</span>
+                        <span className="font-semibold text-[#47765A]">
+                          {fc.orderCount} orders (₹{fc.totalSpent})
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="mt-1 text-xs text-[#8C7A72]">No repeat buyers yet.</p>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Smart WhatsApp Order Assistant */}
+          <div className="rounded-2xl border border-[#EAD9C7] bg-white p-5 shadow-xs lg:col-span-6">
+            <div className="mb-3 flex items-center gap-2">
+              <MessageSquarePlus className="h-5 w-5 text-[#47765A]" />
+              <div>
+                <h2 className="text-base font-bold text-[#292321]">
+                  Smart WhatsApp Order Assistant
+                </h2>
+                <p className="text-xs text-[#6E5F58]">
+                  Paste a WhatsApp message in EN/BN/Banglish. Prices always come from catalog SQL.
+                </p>
+              </div>
+            </div>
+
+            <textarea
+              rows={2}
+              value={waMessage}
+              onChange={(e) => setWaMessage(e.target.value)}
+              placeholder='e.g. "2kg gobindobhog rice, 1 litre mustard oil. Send tomorrow. - Rina"'
+              className="w-full rounded-xl border border-[#EAD9C7] bg-[#FFF8EF]/60 p-3 text-sm text-[#292321] placeholder:text-[#8C7A72] focus:border-[#8F251F] focus:outline-none"
+            />
+
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              <select
+                value={waCustomerId}
+                onChange={(e) => setWaCustomerId(e.target.value)}
+                aria-label="WhatsApp customer override"
+                className="flex-1 rounded-xl border border-[#EAD9C7] bg-[#FFF8EF] px-3 py-2 text-xs font-medium text-[#292321]"
+              >
+                <option value="">Auto-detect customer from message</option>
+                {customers.map((c) => (
+                  <option key={c.id} value={String(c.id)}>
+                    {c.name} ({c.phone})
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                disabled={!waMessage.trim() || busyKey === "wa-parse"}
+                onClick={() => runWhatsAppAssistant(false)}
+                className="rounded-full bg-[#292321] px-4 py-2 text-xs font-semibold text-white hover:bg-black disabled:opacity-50"
+              >
+                {busyKey === "wa-parse" ? "Parsing..." : "Parse Message"}
+              </button>
+            </div>
+
+            {waPreview && (
+              <div className="mt-3 space-y-2.5 rounded-xl border border-[#EAD9C7] bg-[#FFF8EF]/80 p-3.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-bold text-[#292321]">
+                      Customer: {waPreview.matchedCustomer?.name || waPreview.customerHint || "Select customer above"}
+                    </span>
+                    <span className="ml-2 text-[#6E5F58]">Delivery: {waPreview.deliverOn}</span>
+                  </div>
+                  <span className="font-bold text-[#8F251F]">Catalog Total: ₹{waPreview.total}</span>
+                </div>
+
+                {waPreview.items.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {waPreview.items.map((item, i) => (
+                      <span
+                        key={i}
+                        className="rounded-full border border-[#EAD9C7] bg-white px-2.5 py-1 text-[11px] font-medium"
+                      >
+                        {item.qty} {item.unit} {item.name}{" "}
+                        {item.lineTotal != null ? `(₹${item.lineTotal})` : "(Unpriced)"}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {waPreview.confirmationText && (
+                  <div className="rounded-lg border border-[#D4E6D9] bg-white p-2.5">
+                    <div className="mb-1 flex items-center justify-between">
+                      <span className="font-semibold text-[#47765A]">
+                        Copyable WhatsApp Confirmation
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await navigator.clipboard.writeText(waPreview.confirmationText);
+                          setWaCopied(true);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-full bg-[#47765A] px-2.5 py-0.5 text-[10px] font-semibold text-white"
+                      >
+                        <Copy className="h-3 w-3" />
+                        <span>{waCopied ? "Copied!" : "Copy"}</span>
+                      </button>
+                    </div>
+                    <pre className="whitespace-pre-wrap font-sans text-[11px] text-[#292321]">
+                      {waPreview.confirmationText}
+                    </pre>
+                  </div>
+                )}
+
+                {!waPreview.draftOrder && waPreview.items.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={busyKey === "wa-draft"}
+                    onClick={() => runWhatsAppAssistant(true)}
+                    className="w-full rounded-full bg-[#8F251F] py-2 text-xs font-semibold text-white hover:bg-[#741C17] disabled:opacity-50"
+                  >
+                    {busyKey === "wa-draft" ? "Creating Draft..." : "Create Draft Order (For Owner Approval)"}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+
         {/* Drafts Awaiting Owner Approval */}
         <section
           id="drafts"
@@ -695,12 +1268,16 @@ export default function OwnerDashboardPage() {
             <div className="space-y-4">
               {drafts.map((draft) => {
                 const edit = draftEdits[draft.id] || {
-                  total: String(draft.total),
+                  discount: String(draft.discount ?? 0),
                   deliverOn: draft.deliver_on || today,
                   paidNow: "0",
                   promiseDate: "",
                   promiseNote: "",
                 };
+                const previewFinalTotal = Math.max(
+                  0,
+                  Math.round((draft.total - (Number(edit.discount) || 0)) * 100) / 100
+                );
 
                 return (
                   <div
@@ -751,14 +1328,15 @@ export default function OwnerDashboardPage() {
 
                     <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-5">
                       <label className="text-xs font-medium text-[#6E5F58]">
-                        Order Total (₹)
+                        Discount ₹ (Total: ₹{previewFinalTotal})
                         <input
                           type="number"
-                          value={edit.total}
+                          min="0"
+                          value={edit.discount}
                           onChange={(e) =>
                             setDraftEdits((prev) => ({
                               ...prev,
-                              [draft.id]: { ...edit, total: e.target.value },
+                              [draft.id]: { ...edit, discount: e.target.value },
                             }))
                           }
                           className="mt-1 w-full rounded-xl border border-[#EAD9C7] bg-white px-3 py-1.5 text-sm text-[#292321]"
@@ -974,9 +1552,62 @@ export default function OwnerDashboardPage() {
           id="customers"
           className="rounded-2xl border border-[#EAD9C7] bg-white p-5 shadow-xs"
         >
-          <h2 className="mb-3 text-lg font-bold text-[#292321]">
-            Customer Khata, Geniffy Memory &amp; Reminders
-          </h2>
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-lg font-bold text-[#292321]">
+              Customer Khata, Geniffy Memory &amp; Reminders
+            </h2>
+            <span className="text-xs text-[#6E5F58]">
+              Shop-isolated ledger &amp; customer PIN access
+            </span>
+          </div>
+
+          {/* Add Customer Form */}
+          <form
+            onSubmit={handleAddCustomer}
+            className="mb-4 grid grid-cols-1 gap-2 rounded-2xl border border-[#EAD9C7] bg-[#FFF8EF]/70 p-3 sm:grid-cols-5"
+          >
+            <input
+              type="text"
+              required
+              value={newCustName}
+              onChange={(e) => setNewCustName(e.target.value)}
+              placeholder="New customer name"
+              className="rounded-xl border border-[#EAD9C7] bg-white px-3 py-1.5 text-xs"
+            />
+            <input
+              type="text"
+              required
+              value={newCustPhone}
+              onChange={(e) => setNewCustPhone(e.target.value)}
+              placeholder="Phone (+91 ...)"
+              className="rounded-xl border border-[#EAD9C7] bg-white px-3 py-1.5 text-xs"
+            />
+            <select
+              value={newCustLang}
+              onChange={(e) => setNewCustLang(e.target.value as Language)}
+              aria-label="Customer preferred language"
+              className="rounded-xl border border-[#EAD9C7] bg-white px-3 py-1.5 text-xs"
+            >
+              <option value="en">EN</option>
+              <option value="bn">BN</option>
+              <option value="hinglish">Hinglish</option>
+            </select>
+            <input
+              type="text"
+              value={newCustPin}
+              onChange={(e) => setNewCustPin(e.target.value)}
+              placeholder="Khata PIN (optional, 4+)"
+              className="rounded-xl border border-[#EAD9C7] bg-white px-3 py-1.5 text-xs"
+            />
+            <button
+              type="submit"
+              disabled={busyKey === "add-cust"}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#47765A] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#3A634A] disabled:opacity-50"
+            >
+              <UserPlus className="h-3.5 w-3.5" />
+              <span>{busyKey === "add-cust" ? "Adding..." : "Add Customer"}</span>
+            </button>
+          </form>
 
           {/* Mobile Responsive Cards */}
           <div className="space-y-3 md:hidden">
@@ -1096,6 +1727,17 @@ export default function OwnerDashboardPage() {
                         </button>
                         <button
                           type="button"
+                          onClick={() => {
+                            setPinCustomerId(pinCustomerId === c.id ? null : c.id);
+                            setPinValue("");
+                          }}
+                          className="inline-flex items-center gap-1 rounded-full border border-[#EAD9C7] bg-white px-2.5 py-1 text-xs font-semibold text-[#5E4A44] hover:border-[#8F251F]/40"
+                        >
+                          <KeyRound className="h-3 w-3" />
+                          <span>PIN</span>
+                        </button>
+                        <button
+                          type="button"
                           disabled={busyKey === `forget-${c.id}`}
                           onClick={() => handleForget(c.id, c.name)}
                           className="rounded-full border border-rose-200 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
@@ -1103,6 +1745,25 @@ export default function OwnerDashboardPage() {
                           Forget
                         </button>
                       </div>
+                      {pinCustomerId === c.id && (
+                        <div className="mt-2 flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            value={pinValue}
+                            onChange={(e) => setPinValue(e.target.value)}
+                            placeholder="4+ digit PIN"
+                            className="w-28 rounded-lg border border-[#EAD9C7] bg-[#FFF8EF] px-2 py-1 text-xs"
+                          />
+                          <button
+                            type="button"
+                            disabled={busyKey === `pin-${c.id}`}
+                            onClick={() => handleSavePin(c.id)}
+                            className="rounded-lg bg-[#47765A] px-2.5 py-1 text-xs font-semibold text-white"
+                          >
+                            Save
+                          </button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -1231,11 +1892,25 @@ export default function OwnerDashboardPage() {
                     <div className="text-xs font-semibold uppercase text-[#47765A]">
                       Learned Memories ({memoryPanel.memories.length})
                     </div>
-                    <ul className="mt-1.5 space-y-1 text-xs text-[#6E5F58]">
+                    <ul className="mt-1.5 space-y-1.5 text-xs text-[#6E5F58]">
                       {memoryPanel.memories.map((m) => (
-                        <li key={m.id}>
-                          <span className="font-mono text-[#8F251F]">#{m.id}</span> [{m.kind}]{" "}
-                          {m.text}
+                        <li
+                          key={m.id}
+                          className="flex items-start justify-between gap-2 rounded-lg bg-[#FFF8EF]/60 px-2.5 py-1.5"
+                        >
+                          <div>
+                            <span className="font-mono text-[#8F251F]">#{m.id}</span> [{m.kind}]{" "}
+                            {m.text}
+                          </div>
+                          <button
+                            type="button"
+                            disabled={busyKey === `forget-mem-${m.id}`}
+                            onClick={() => handleDeleteSingleMemory(memoryPanel.customerId, m.id)}
+                            title="Delete this memory"
+                            className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-100"
+                          >
+                            ×
+                          </button>
                         </li>
                       ))}
                     </ul>
@@ -1252,26 +1927,118 @@ export default function OwnerDashboardPage() {
           className="grid grid-cols-1 gap-6 lg:grid-cols-12"
         >
           <div className="rounded-2xl border border-[#EAD9C7] bg-white p-5 shadow-xs lg:col-span-6">
-            <h2 className="mb-3 text-base font-bold text-[#292321]">
-              Shop Catalog Rates ({catalog.length} items)
-            </h2>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-bold text-[#292321]">
+                Inventory &amp; Catalog Rates ({catalog.length} items)
+              </h2>
+              {bi && bi.lowStockItems.length > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-semibold text-amber-900">
+                  <AlertTriangle className="h-3 w-3" />
+                  <span>{bi.lowStockItems.length} low stock</span>
+                </span>
+              )}
+            </div>
+
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              {catalog.map((item) => (
-                <div
-                  key={item.id}
-                  className="flex items-center justify-between rounded-xl border border-[#EAD9C7] bg-[#FFF8EF]/60 px-3 py-2"
-                >
-                  <div className="flex items-center gap-2.5">
-                    <ProductThumb name={item.name} size="sm" />
-                    <div>
-                      <div className="text-xs font-bold text-[#292321]">{item.name}</div>
-                      <div className="text-[11px] text-[#6E5F58]">per {item.unit}</div>
+              {catalog.map((item) => {
+                const isLow = item.stock_qty <= item.low_stock_threshold;
+                return (
+                  <div
+                    key={item.id}
+                    className={`rounded-xl border px-3 py-2.5 ${
+                      isLow
+                        ? "border-amber-300 bg-amber-50/70"
+                        : "border-[#EAD9C7] bg-[#FFF8EF]/60"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <ProductThumb name={item.name} size="sm" />
+                        <div>
+                          <div className="text-xs font-bold text-[#292321]">{item.name}</div>
+                          <div className="text-[11px] text-[#6E5F58]">
+                            ₹{item.price_per_unit}/{item.unit} ·{" "}
+                            <span className={isLow ? "font-bold text-amber-900" : ""}>
+                              Stock: {item.stock_qty} {item.unit}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="mt-2 flex items-center gap-1.5">
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.5"
+                        value={stockEdits[item.id] ?? String(item.stock_qty)}
+                        onChange={(e) =>
+                          setStockEdits((prev) => ({ ...prev, [item.id]: e.target.value }))
+                        }
+                        aria-label={`Stock for ${item.name}`}
+                        className="w-20 rounded-lg border border-[#EAD9C7] bg-white px-2 py-1 text-xs"
+                      />
+                      <button
+                        type="button"
+                        disabled={busyKey === `stock-${item.id}`}
+                        onClick={() => saveStock(item)}
+                        className="rounded-lg bg-[#292321] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-black disabled:opacity-50"
+                      >
+                        {busyKey === `stock-${item.id}` ? "..." : "Update"}
+                      </button>
                     </div>
                   </div>
-                  <span className="text-sm font-bold text-[#8F251F]">₹{item.price_per_unit}</span>
-                </div>
-              ))}
+                );
+              })}
             </div>
+
+            <form
+              onSubmit={handleAddProduct}
+              className="mt-3 grid grid-cols-2 gap-2 rounded-xl border border-dashed border-[#EAD9C7] bg-[#FFF8EF]/60 p-3 sm:grid-cols-5"
+            >
+              <input
+                type="text"
+                required
+                value={newProdName}
+                onChange={(e) => setNewProdName(e.target.value)}
+                placeholder="Item name"
+                className="col-span-2 rounded-lg border border-[#EAD9C7] bg-white px-2.5 py-1.5 text-xs sm:col-span-1"
+              />
+              <input
+                type="text"
+                required
+                value={newProdUnit}
+                onChange={(e) => setNewProdUnit(e.target.value)}
+                placeholder="Unit (kg)"
+                className="rounded-lg border border-[#EAD9C7] bg-white px-2.5 py-1.5 text-xs"
+              />
+              <input
+                type="number"
+                required
+                min="0"
+                step="0.5"
+                value={newProdPrice}
+                onChange={(e) => setNewProdPrice(e.target.value)}
+                placeholder="Price ₹"
+                className="rounded-lg border border-[#EAD9C7] bg-white px-2.5 py-1.5 text-xs"
+              />
+              <input
+                type="number"
+                min="0"
+                value={newProdStock}
+                onChange={(e) => setNewProdStock(e.target.value)}
+                placeholder="Stock"
+                className="rounded-lg border border-[#EAD9C7] bg-white px-2.5 py-1.5 text-xs"
+              />
+              <button
+                type="submit"
+                disabled={busyKey === "add-prod"}
+                className="col-span-2 inline-flex items-center justify-center gap-1 rounded-lg bg-[#8F251F] px-3 py-1.5 text-xs font-semibold text-white sm:col-span-1"
+              >
+                <PackagePlus className="h-3.5 w-3.5" />
+                <span>Add</span>
+              </button>
+            </form>
           </div>
 
           <div className="rounded-2xl border border-[#EAD9C7] bg-white p-5 shadow-xs lg:col-span-6">
@@ -1336,8 +2103,9 @@ export default function OwnerDashboardPage() {
           <div id="account" className="rounded-2xl border border-[#EAD9C7] bg-white p-5 shadow-xs">
             <h3 className="text-sm font-bold text-[#292321]">Shop Account</h3>
             <p className="mt-1 text-xs text-[#6E5F58]">
-              Mudi-Fied Kirana · Shop #1 · Salt Lake, Kolkata. Memory spaces grouped under{" "}
-              <code>shop_1_cust_*</code>.
+              {shopMeta?.name || "Mudi-Fied Kirana"} · Shop #{shopMeta?.id ?? 1}
+              {shopMeta?.address ? ` · ${shopMeta.address}` : ""}. Memory spaces grouped under{" "}
+              <code>shop_{shopMeta?.id ?? 1}_cust_*</code>.
             </p>
           </div>
 
@@ -1347,7 +2115,7 @@ export default function OwnerDashboardPage() {
               <span>Privacy &amp; Memory Reset</span>
             </h3>
             <p className="mt-1 text-xs text-[#6E5F58]">
-              Erase all Geniffy memory spaces belonging to Shop #1.
+              Erase all Geniffy memory spaces belonging to Shop #{shopMeta?.id ?? 1}.
             </p>
             <button
               type="button"
@@ -1371,6 +2139,8 @@ export default function OwnerDashboardPage() {
             </p>
           </div>
         </section>
+        </>
+        )}
       </main>
     </OwnerShell>
   );

@@ -1,12 +1,14 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import {
   ClipboardList,
   Headphones,
   LayoutDashboard,
+  LogIn,
+  LogOut,
   Menu,
   MessageCircle,
   Package,
@@ -23,9 +25,38 @@ interface OwnerShellProps {
   activeNav?: "dashboard" | "orders" | "customers" | "products" | "account" | "settings" | "chat";
 }
 
+interface AuthSessionSummary {
+  authenticated: boolean;
+  role?: "owner" | "customer";
+  shop?: { id: number; name: string } | null;
+  owner?: { name: string; email: string } | null;
+}
+
 export function OwnerShell({ children, activeNav }: OwnerShellProps) {
   const pathname = usePathname();
+  const router = useRouter();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [authInfo, setAuthInfo] = useState<AuthSessionSummary | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/auth/me")
+      .then((res) => res.json())
+      .then((data: AuthSessionSummary) => {
+        if (active) setAuthInfo(data);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  async function handleSignOut() {
+    await fetch("/api/auth/logout", { method: "POST" });
+    setAuthInfo({ authenticated: false });
+    router.push("/login");
+    router.refresh();
+  }
 
   const resolvedNav =
     activeNav ??
@@ -86,6 +117,34 @@ export function OwnerShell({ children, activeNav }: OwnerShellProps) {
       </div>
 
       <div className="space-y-3 pt-6">
+        {authInfo?.authenticated ? (
+          <div className="rounded-xl border border-white/15 bg-[#741C17] px-3.5 py-2.5 text-xs">
+            <div className="truncate font-semibold text-[#FFF8EF]">
+              {authInfo.shop?.name || "Shop"}
+            </div>
+            <div className="truncate text-[11px] text-[#FCEBDD]/80">
+              {authInfo.owner?.name || "Signed In"} · Shop #{authInfo.shop?.id ?? 1}
+            </div>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-white/15 px-2.5 py-1 text-[11px] font-semibold text-[#FFF8EF] transition hover:bg-white/25"
+            >
+              <LogOut className="h-3 w-3" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        ) : (
+          <Link
+            href="/login"
+            onClick={() => setMobileOpen(false)}
+            className="flex items-center gap-2.5 rounded-xl border border-white/20 bg-white/10 px-3.5 py-2 text-xs font-semibold text-[#FFF8EF] transition hover:bg-white/20"
+          >
+            <LogIn className="h-4 w-4 shrink-0" />
+            <span>Owner / Customer Sign In</span>
+          </Link>
+        )}
+
         <Link
           href="/"
           className="flex items-center gap-2.5 rounded-xl border border-white/15 bg-white/10 px-3.5 py-2 text-xs font-medium text-[#FFF8EF] transition hover:bg-white/15"

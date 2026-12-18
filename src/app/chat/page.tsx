@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { OwnerShell } from "@/components/OwnerShell";
 import { ProductThumb } from "@/components/StoreIllustrations";
+import { useIsMounted } from "@/lib/use-is-mounted";
 
 interface Customer {
   id: number;
@@ -69,7 +70,7 @@ function formatBubbleTime(createdAt: string): string {
 }
 
 export default function ChatSimulatorPage() {
-  const [mounted, setMounted] = useState(false);
+  const mounted = useIsMounted();
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [selectedCustomerId, setSelectedCustomerId] = useState<number | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -78,6 +79,7 @@ export default function ChatSimulatorPage() {
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [needsAuth, setNeedsAuth] = useState(false);
   const [latestDraft, setLatestDraft] = useState<DraftOrder | null>(null);
   const [memoryBriefing, setMemoryBriefing] = useState<string | null>(null);
   const [memoryWarning, setMemoryWarning] = useState<string | null>(null);
@@ -85,9 +87,14 @@ export default function ChatSimulatorPage() {
 
   const loadCustomers = useCallback(async (preferredId?: number | null) => {
     try {
-      const res = await fetch("/api/customers?shopId=1");
+      const res = await fetch("/api/customers");
+      if (res.status === 401) {
+        setNeedsAuth(true);
+        return;
+      }
       const data = await res.json();
       if (res.ok && Array.isArray(data.customers)) {
+        setNeedsAuth(false);
         setCustomers(data.customers);
         if (data.customers.length > 0) {
           setSelectedCustomerId((prev) => {
@@ -102,13 +109,17 @@ export default function ChatSimulatorPage() {
         }
       }
     } catch {
-      setError("Failed to load customers. Ensure the database is seeded.");
+      setError("Failed to load customers. Ensure you are signed in and the database is seeded.");
     }
   }, []);
 
   const loadThread = useCallback(async (customerId: number) => {
     try {
       const res = await fetch(`/api/chat?customerId=${customerId}`);
+      if (res.status === 401) {
+        setNeedsAuth(true);
+        return;
+      }
       const data = await res.json();
       if (res.ok) {
         setMessages(data.messages || []);
@@ -122,23 +133,30 @@ export default function ChatSimulatorPage() {
   }, []);
 
   useEffect(() => {
-    setMounted(true);
     const params = new URLSearchParams(window.location.search);
     const custParam = Number(params.get("customerId"));
     const prefill = params.get("prefill");
-    if (prefill) setInput(prefill);
-    loadCustomers(Number.isInteger(custParam) && custParam > 0 ? custParam : null);
+    queueMicrotask(() => {
+      if (prefill) setInput(prefill);
+      void loadCustomers(Number.isInteger(custParam) && custParam > 0 ? custParam : null);
+    });
   }, [loadCustomers]);
 
   useEffect(() => {
     if (selectedCustomerId) {
-      setLatestDraft(null);
-      setMemoryBriefing(null);
-      setMemoryWarning(null);
-      setError(null);
-      loadThread(selectedCustomerId);
+      queueMicrotask(() => {
+        void loadThread(selectedCustomerId);
+      });
     }
   }, [selectedCustomerId, loadThread]);
+
+  function handleSelectCustomer(customerId: number) {
+    setLatestDraft(null);
+    setMemoryBriefing(null);
+    setMemoryWarning(null);
+    setError(null);
+    setSelectedCustomerId(customerId);
+  }
 
   function startBengaliVoice() {
     type SpeechWindow = Window & {
@@ -203,11 +221,15 @@ export default function ChatSimulatorPage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          shopId: 1,
           customerId: selectedCustomerId,
           message,
+          idempotencyKey: `chat_${crypto.randomUUID()}`,
         }),
       });
+      if (res.status === 401) {
+        setNeedsAuth(true);
+        return;
+      }
       const data = await res.json();
       if (data.memoryBriefing) setMemoryBriefing(data.memoryBriefing);
       if (data.memoryError) setMemoryWarning(data.memoryError);
@@ -281,7 +303,7 @@ export default function ChatSimulatorPage() {
                   <button
                     key={c.id}
                     type="button"
-                    onClick={() => setSelectedCustomerId(c.id)}
+                    onClick={() => handleSelectCustomer(c.id)}
                     className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
                       selected
                         ? "bg-[#8F251F] text-[#FFF8EF] shadow-xs"
@@ -335,6 +357,29 @@ export default function ChatSimulatorPage() {
 
             {/* Message Bubbles */}
             <div className="mudi-chat-bg flex-1 space-y-3.5 overflow-y-auto p-4 sm:p-6">
+              {needsAuth ? (
+                <div className="mx-auto mt-8 max-w-md rounded-3xl border border-[#EAD9C7] bg-white p-6 text-center shadow-sm">
+                  <p className="text-base font-bold text-[#292321]">Sign In Required for Chat Order</p>
+                  <p className="mt-1.5 text-xs text-[#6E5F58]">
+                    Sign in as the shop owner (to simulate any customer) or with your Customer Khata PIN.
+                  </p>
+                  <div className="mt-4 flex flex-wrap justify-center gap-2.5">
+                    <Link
+                      href="/login?next=/chat"
+                      className="rounded-full bg-[#8F251F] px-4 py-2 text-xs font-semibold text-white hover:bg-[#741C17]"
+                    >
+                      Owner Sign In
+                    </Link>
+                    <Link
+                      href="/login?tab=customer&next=/chat"
+                      className="rounded-full bg-[#47765A] px-4 py-2 text-xs font-semibold text-white hover:bg-[#3A634A]"
+                    >
+                      Customer PIN Login
+                    </Link>
+                  </div>
+                </div>
+              ) : null}
+
               {/* Greeting bubble when empty */}
               {messages.length === 0 && (
                 <div className="flex items-start gap-2.5">
@@ -387,6 +432,22 @@ export default function ChatSimulatorPage() {
                   </div>
                 );
               })}
+
+              {sending && (
+                <div className="flex items-end gap-2 justify-start">
+                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[#8F251F] text-[11px] font-bold text-[#FFF8EF]">
+                    মু
+                  </div>
+                  <div className="rounded-2xl rounded-bl-xs border border-[#EAD9C7] bg-white px-4 py-2.5 text-xs text-[#6E5F58] shadow-xs">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#8F251F]" />
+                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#8F251F] [animation-delay:120ms]" />
+                      <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#8F251F] [animation-delay:240ms]" />
+                      <span className="ml-1">Checking memory &amp; catalog prices...</span>
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Geniffy Recall Strip */}

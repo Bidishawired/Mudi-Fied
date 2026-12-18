@@ -23,6 +23,7 @@ import {
   KiranaShopIllustration,
   ProductThumb,
 } from "@/components/StoreIllustrations";
+import { useIsMounted } from "@/lib/use-is-mounted";
 
 interface CatalogItem {
   id: number;
@@ -48,10 +49,9 @@ export default function CustomerStorefrontPage() {
   const [search, setSearch] = useState("");
   const [activeCategory, setActiveCategory] = useState<string>("all");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [mounted, setMounted] = useState(false);
+  const mounted = useIsMounted();
 
   useEffect(() => {
-    setMounted(true);
     let active = true;
     (async () => {
       try {
@@ -129,13 +129,20 @@ export default function CustomerStorefrontPage() {
             </Link>
 
             <Link
-              href="/owner"
+              href="/account"
               className="inline-flex items-center gap-2 rounded-full border border-[#EAD9C7] bg-white px-3.5 py-1.5 text-xs font-semibold text-[#292321] shadow-xs transition hover:border-[#8F251F]/40 hover:bg-[#FCEBDD]/50"
             >
               <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[#FCEBDD] text-[#8F251F]">
                 <User className="h-3.5 w-3.5" />
               </span>
               <span>My Account</span>
+            </Link>
+
+            <Link
+              href="/owner"
+              className="inline-flex items-center rounded-full border border-[#EAD9C7] bg-[#FCEBDD]/60 px-3 py-1.5 text-xs font-semibold text-[#8F251F] transition hover:bg-[#FCEBDD]"
+            >
+              Owner
             </Link>
           </div>
 
@@ -176,11 +183,17 @@ export default function CustomerStorefrontPage() {
                   Order on WhatsApp
                 </Link>
                 <Link
-                  href="/owner"
+                  href="/account"
                   className="inline-flex items-center gap-2 rounded-full border border-[#EAD9C7] bg-white px-4 py-2 text-xs font-semibold text-[#292321]"
                 >
                   <User className="h-3.5 w-3.5" />
-                  My Account (Owner)
+                  My Khata Account
+                </Link>
+                <Link
+                  href="/owner"
+                  className="inline-flex items-center gap-2 rounded-full border border-[#EAD9C7] bg-[#FCEBDD] px-4 py-2 text-xs font-semibold text-[#8F251F]"
+                >
+                  Owner Portal
                 </Link>
               </div>
             </div>

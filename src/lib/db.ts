@@ -913,7 +913,7 @@ export async function setCustomerPinHash(
 
 export async function listCustomers(shopId: number): Promise<CustomerRow[]> {
   const db = await getDb();
-  const rows = await db.queryAll<CustomerRow & { has_pin: number }>(
+  const rows = await db.queryAll<Omit<CustomerRow, "has_pin"> & { has_pin: number }>(
     "SELECT id, shop_id, name, phone, language, CASE WHEN pin_hash IS NOT NULL THEN 1 ELSE 0 END AS has_pin FROM customers WHERE shop_id = ? ORDER BY id ASC",
     [shopId]
   );
@@ -1048,7 +1048,7 @@ export async function getCustomerDue(
 
 export async function getShopCustomersWithDues(shopId: number): Promise<CustomerWithDue[]> {
   const db = await getDb();
-  const rows = await db.queryAll<CustomerWithDue & { has_pin: number }>(
+  const rows = await db.queryAll<Omit<CustomerWithDue, "has_pin"> & { has_pin: number }>(
     `
     SELECT
       c.id,

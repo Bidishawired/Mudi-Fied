@@ -15,9 +15,10 @@ import {
 } from "lucide-react";
 import { OwnerShell } from "@/components/OwnerShell";
 import { ProductThumb } from "@/components/StoreIllustrations";
+import { useIsMounted } from "@/lib/use-is-mounted";
 
 type OrderStatus = "draft" | "confirmed" | "delivered";
-type StatusTab = "all" | OrderStatus;
+type StatusTab = "all" | OrderStatus | "cancelled";
 
 interface OrderItem {
   name: string;
@@ -35,8 +36,10 @@ interface OrderRecord {
   customer_language: "en" | "bn" | "hinglish";
   customer_due: number;
   total: number;
+  discount?: number;
   status: OrderStatus;
   deliver_on: string | null;
+  cancelled_at?: string | null;
   created_at: string;
   items: OrderItem[];
 }
@@ -54,7 +57,14 @@ function formatOrderTimestamp(createdAt: string): string {
   }).format(parsed);
 }
 
-function StatusBadge({ status }: { status: OrderStatus }) {
+function StatusBadge({ status, cancelledAt }: { status: OrderStatus; cancelledAt?: string | null }) {
+  if (cancelledAt) {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-stone-200 px-3 py-1 text-xs font-semibold text-stone-700">
+        Cancelled
+      </span>
+    );
+  }
   if (status === "delivered") {
     return (
       <span className="inline-flex items-center gap-1 rounded-full bg-[#E3F1E8] px-3 py-1 text-xs font-semibold text-[#2E5E42]">
@@ -80,10 +90,11 @@ function StatusBadge({ status }: { status: OrderStatus }) {
 }
 
 export default function OrderManagementPage() {
-  const [mounted, setMounted] = useState(false);
+  const mounted = useIsMounted();
   const [today, setToday] = useState("");
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [needsAuth, setNeedsAuth] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -92,8 +103,8 @@ export default function OrderManagementPage() {
   const [extraFilter, setExtraFilter] = useState<"all" | "today" | "with_due">("all");
   const [selectedOrder, setSelectedOrder] = useState<OrderRecord | null>(null);
 
-  // Confirm draft form inside Details drawer
-  const [confirmTotal, setConfirmTotal] = useState("");
+  // Confirm draft form inside Details drawer (server always computes total from catalog - discount)
+  const [confirmDiscount, setConfirmDiscount] = useState("0");
   const [confirmPaid, setConfirmPaid] = useState("0");
   const [confirmDeliverOn, setConfirmDeliverOn] = useState("");
   const [confirmPromiseDate, setConfirmPromiseDate] = useState("");
@@ -104,12 +115,18 @@ export default function OrderManagementPage() {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch("/api/owner?shopId=1");
+      const res = await fetch("/api/owner");
+      if (res.status === 401 || res.status === 403) {
+        setNeedsAuth(true);
+        setLoading(false);
+        return;
+      }
       const data = await res.json();
       if (!res.ok) {
         setError(data.error || "Failed to load orders.");
         return;
       }
+      setNeedsAuth(false);
       setToday(data.today || "");
       setOrders(data.allOrders || []);
       setSelectedOrder((prev) => {
@@ -124,13 +141,14 @@ export default function OrderManagementPage() {
   }, []);
 
   useEffect(() => {
-    setMounted(true);
-    loadOrders();
+    queueMicrotask(() => {
+      void loadOrders();
+    });
   }, [loadOrders]);
 
   function openDetails(order: OrderRecord) {
     setSelectedOrder(order);
-    setConfirmTotal(String(order.total));
+    setConfirmDiscount(String(order.discount ?? 0));
     setConfirmPaid("0");
     setConfirmDeliverOn(order.deliver_on || today);
     setConfirmPromiseDate("");
@@ -142,13 +160,13 @@ export default function OrderManagementPage() {
     setError(null);
     setNotice(null);
     try {
-      const total = Number(confirmTotal);
+      const discount = Number(confirmDiscount);
       const paidAmount = Number(confirmPaid);
       const res = await fetch(`/api/orders/${order.id}/confirm`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          total: Number.isFinite(total) ? total : order.total,
+          discount: Number.isFinite(discount) && discount >= 0 ? discount : 0,
           deliverOn: confirmDeliverOn || today,
           paidAmount: Number.isFinite(paidAmount) && paidAmount > 0 ? paidAmount : 0,
           paymentPromise:
@@ -162,7 +180,7 @@ export default function OrderManagementPage() {
         setError(data.error || "Could not confirm order.");
         return;
       }
-      setNotice(`Confirmed Order #${order.id} for ${order.customer_name}. Due: ₹${data.dueAfter}.`);
+      setNotice(`Confirmed Order #${order.id} for ${order.customer_name}. Server Total: ₹${data.order?.total ?? order.total}. Due: ₹${data.dueAfter}.`);
       await loadOrders();
     } catch {
       setError("Network error confirming order.");
@@ -195,19 +213,48 @@ export default function OrderManagementPage() {
     }
   }
 
+  async function handleCancelOrder(order: OrderRecord) {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch(`/api/orders/${order.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "cancel", reason: "Cancelled by shop owner" }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || "Could not cancel order.");
+        return;
+      }
+      setNotice(`Order #${order.id} cancelled cleanly.`);
+      await loadOrders();
+    } catch {
+      setError("Network error cancelling order.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const counts = useMemo(() => {
     return {
       all: orders.length,
-      draft: orders.filter((o) => o.status === "draft").length,
-      confirmed: orders.filter((o) => o.status === "confirmed").length,
-      delivered: orders.filter((o) => o.status === "delivered").length,
+      draft: orders.filter((o) => !o.cancelled_at && o.status === "draft").length,
+      confirmed: orders.filter((o) => !o.cancelled_at && o.status === "confirmed").length,
+      delivered: orders.filter((o) => !o.cancelled_at && o.status === "delivered").length,
+      cancelled: orders.filter((o) => Boolean(o.cancelled_at)).length,
     };
   }, [orders]);
 
   const filteredOrders = useMemo(() => {
     const q = search.trim().toLowerCase();
     return orders.filter((o) => {
-      if (tab !== "all" && o.status !== tab) return false;
+      if (tab === "cancelled") {
+        if (!o.cancelled_at) return false;
+      } else if (tab !== "all") {
+        if (o.cancelled_at || o.status !== tab) return false;
+      }
       if (extraFilter === "today" && today && o.deliver_on !== today) return false;
       if (extraFilter === "with_due" && o.customer_due <= 0) return false;
       if (!q) return true;
@@ -274,6 +321,21 @@ export default function OrderManagementPage() {
         </div>
 
         {/* Status Tabs */}
+        {needsAuth ? (
+          <div className="rounded-2xl border border-[#EAD9C7] bg-white p-8 text-center shadow-xs">
+            <h2 className="text-lg font-bold text-[#292321]">Owner Sign In Required</h2>
+            <p className="mt-1 text-sm text-[#6E5F58]">
+              Sign in with your shop owner account to view and confirm orders.
+            </p>
+            <Link
+              href="/login?next=/owner/orders"
+              className="mt-4 inline-flex rounded-full bg-[#8F251F] px-5 py-2.5 text-xs font-semibold text-white hover:bg-[#741C17]"
+            >
+              Sign In as Owner
+            </Link>
+          </div>
+        ) : (
+        <>
         <div className="flex flex-wrap gap-2">
           {(
             [
@@ -281,6 +343,9 @@ export default function OrderManagementPage() {
               { id: "draft", label: `Pending (${counts.draft})` },
               { id: "confirmed", label: `Out for Delivery (${counts.confirmed})` },
               { id: "delivered", label: `Delivered (${counts.delivered})` },
+              ...(counts.cancelled > 0
+                ? [{ id: "cancelled" as const, label: `Cancelled (${counts.cancelled})` }]
+                : []),
             ] as const
           ).map((t) => {
             const active = tab === t.id;
@@ -340,7 +405,7 @@ export default function OrderManagementPage() {
                           </div>
                         </div>
                       </div>
-                      <StatusBadge status={order.status} />
+                      <StatusBadge status={order.status} cancelledAt={order.cancelled_at} />
                     </div>
 
                     <div className="flex items-center justify-between gap-2 pt-1">
@@ -414,7 +479,7 @@ export default function OrderManagementPage() {
                       </td>
 
                       <td className="px-5 py-4 align-middle">
-                        <StatusBadge status={order.status} />
+                        <StatusBadge status={order.status} cancelledAt={order.cancelled_at} />
                       </td>
 
                       <td className="px-5 py-4 text-right align-middle">
@@ -446,7 +511,7 @@ export default function OrderManagementPage() {
                     <h2 className="text-xl font-bold text-[#292321]">
                       Order #{selectedOrder.id}
                     </h2>
-                    <StatusBadge status={selectedOrder.status} />
+                      <StatusBadge status={selectedOrder.status} cancelledAt={selectedOrder.cancelled_at} />
                   </div>
                   <p className="mt-1 text-xs text-[#6E5F58]">
                     {selectedOrder.customer_name} · {selectedOrder.customer_phone} ·{" "}
@@ -494,19 +559,25 @@ export default function OrderManagementPage() {
                 </span>
               </div>
 
-              {selectedOrder.status === "draft" && (
+              {selectedOrder.status === "draft" && !selectedOrder.cancelled_at && (
                 <div className="mt-4 space-y-3 rounded-2xl border border-[#EAD9C7] bg-white p-4">
-                  <div className="text-xs font-bold uppercase tracking-wide text-[#8F251F]">
-                    Owner Approval (Confirms order &amp; saves to Geniffy)
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-bold uppercase tracking-wide text-[#8F251F]">
+                      Owner Approval (Server-computed catalog pricing)
+                    </div>
+                    <div className="text-xs font-semibold text-[#47765A]">
+                      Final Total: ₹{Math.max(0, Math.round((selectedOrder.total - (Number(confirmDiscount) || 0)) * 100) / 100)}
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                     <label className="text-xs text-[#6E5F58]">
-                      Total (₹)
+                      Discount (₹)
                       <input
                         type="number"
-                        value={confirmTotal}
-                        onChange={(e) => setConfirmTotal(e.target.value)}
+                        min="0"
+                        value={confirmDiscount}
+                        onChange={(e) => setConfirmDiscount(e.target.value)}
                         className="mt-1 w-full rounded-xl border border-[#EAD9C7] px-3 py-1.5 text-sm text-[#292321]"
                       />
                     </label>
@@ -514,6 +585,7 @@ export default function OrderManagementPage() {
                       Paid Now (₹)
                       <input
                         type="number"
+                        min="0"
                         value={confirmPaid}
                         onChange={(e) => setConfirmPaid(e.target.value)}
                         className="mt-1 w-full rounded-xl border border-[#EAD9C7] px-3 py-1.5 text-sm text-[#292321]"
@@ -552,20 +624,38 @@ export default function OrderManagementPage() {
                     </label>
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => handleConfirmOrder(selectedOrder)}
-                    className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-[#8F251F] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#741C17] disabled:opacity-50"
-                  >
-                    <Check className="h-4 w-4" />
-                    <span>{busy ? "Confirming..." : "Confirm Order"}</span>
-                  </button>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleConfirmOrder(selectedOrder)}
+                      className="inline-flex flex-1 items-center justify-center gap-2 rounded-full bg-[#8F251F] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#741C17] disabled:opacity-50"
+                    >
+                      <Check className="h-4 w-4" />
+                      <span>{busy ? "Confirming..." : "Confirm Order"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleCancelOrder(selectedOrder)}
+                      className="inline-flex items-center justify-center rounded-full border border-rose-300 bg-rose-50 px-4 py-2.5 text-xs font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+                    >
+                      Cancel Draft
+                    </button>
+                  </div>
                 </div>
               )}
 
-              {selectedOrder.status === "confirmed" && (
-                <div className="mt-4 flex justify-end">
+              {selectedOrder.status === "confirmed" && !selectedOrder.cancelled_at && (
+                <div className="mt-4 flex flex-wrap justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleCancelOrder(selectedOrder)}
+                    className="inline-flex items-center gap-2 rounded-full border border-rose-300 bg-rose-50 px-4 py-2.5 text-xs font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+                  >
+                    Cancel Order
+                  </button>
                   <button
                     type="button"
                     disabled={busy}
@@ -589,6 +679,8 @@ export default function OrderManagementPage() {
               </div>
             </div>
           </div>
+        )}
+        </>
         )}
       </main>
     </OwnerShell>

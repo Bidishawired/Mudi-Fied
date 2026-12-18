@@ -501,7 +501,7 @@ test("5. AI & Geniffy: schema validation, multilingual intents, fallback on miss
   const recallFallback = await recall(1, 7, "atta");
   const recallShop2Fallback = await recall(2, 7, "atta");
   const rememberFallback = await remember(1, 7, "ordered 2 kg atta");
-  const correctFallback = await correct(1, 7, { newText: "owes ₹0", kind: "due" });
+  const correctFallback = await correct(1, 7, { text: "owes ₹0", kind: "due" });
   const forgetFallback = await forget(1, 7);
   process.env.GENIFFY_API_KEY = origGeniffy;
 

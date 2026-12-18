@@ -1,35 +1,43 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import { requireOwnerSession } from "@/lib/auth";
 import { formatShortDateIST, getTodayIST } from "@/lib/date";
 import {
+  cancelOrderInDb,
   getCustomerById,
   getCustomerDue,
   getOrderById,
   markOrderDeliveredInDb,
-  priceItemsFromCatalog,
   updateDraftOrder,
 } from "@/lib/db";
 import { correct, remember } from "@/lib/memory";
 
 const PatchOrderSchema = z.object({
-  action: z.enum(["deliver", "edit"]),
+  action: z.enum(["deliver", "edit", "cancel"]),
   items: z
     .array(
       z.object({
-        name: z.string().min(1),
+        catalogItemId: z.number().int().positive().nullable().optional(),
+        name: z.string().trim().min(1),
         qty: z.number().positive(),
-        unit: z.string().min(1),
+        unit: z.string().trim().min(1),
       })
     )
     .optional(),
-  total: z.number().nonnegative().optional(),
+  discount: z.number().nonnegative().optional(),
   deliverOn: z.string().trim().min(4).optional().nullable(),
+  reason: z.string().trim().max(200).optional(),
 });
 
 export async function PATCH(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireOwnerSession(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error }, { status: auth.status });
+  }
+
   try {
     const { id } = await context.params;
     const orderId = Number(id);
@@ -37,14 +45,15 @@ export async function PATCH(
       return NextResponse.json({ error: "Invalid order ID." }, { status: 400 });
     }
 
-    const existing = await getOrderById(orderId);
+    const shopId = auth.session.shopId;
+    const existing = await getOrderById(orderId, shopId);
     if (!existing) {
-      return NextResponse.json({ error: "Order not found." }, { status: 404 });
+      return NextResponse.json({ error: "Order not found in your shop." }, { status: 404 });
     }
 
-    const customer = await getCustomerById(existing.customer_id);
+    const customer = await getCustomerById(existing.customer_id, shopId);
     if (!customer) {
-      return NextResponse.json({ error: "Customer not found." }, { status: 404 });
+      return NextResponse.json({ error: "Customer not found in your shop." }, { status: 404 });
     }
 
     const body = await req.json();
@@ -60,16 +69,17 @@ export async function PATCH(
     const dateLabel = formatShortDateIST(todayISO);
 
     if (parsed.data.action === "deliver") {
-      const updated = await markOrderDeliveredInDb(orderId);
+      const updated = await markOrderDeliveredInDb(orderId, shopId, auth.session.ownerId);
       const itemsText = existing.items.map((i) => `${i.qty} ${i.unit} ${i.name}`).join(" + ");
       const memRes = await remember(
-        customer.shop_id,
+        shopId,
         customer.id,
         `order #${orderId} (${itemsText}, ₹${existing.total}) delivered on ${dateLabel}.`,
         {
           date: todayISO,
           title: `${dateLabel} delivery #${orderId}`,
           kind: "delivery",
+          externalId: `shop-${shopId}-delivery-${orderId}`,
         }
       );
 
@@ -81,32 +91,56 @@ export async function PATCH(
       });
     }
 
-    // Edit order items/total/deliverOn
-    let nextItems = existing.items;
-    let nextTotal = parsed.data.total ?? existing.total;
+    if (parsed.data.action === "cancel") {
+      const { order, dueAfter } = await cancelOrderInDb({
+        shopId,
+        orderId,
+        reason: parsed.data.reason,
+        actorId: auth.session.ownerId,
+      });
 
-    if (parsed.data.items) {
-      const repriced = await priceItemsFromCatalog(customer.shop_id, parsed.data.items);
-      nextItems = repriced.items;
-      nextTotal = parsed.data.total !== undefined ? parsed.data.total : repriced.total;
+      let memoryWarning: string | undefined;
+      if (existing.status !== "draft") {
+        const corrRes = await correct(shopId, customer.id, {
+          kind: "order",
+          date: todayISO,
+          text: `order #${orderId} cancelled on ${dateLabel}; current total due is ₹${dueAfter}.`,
+        });
+        if (!corrRes.ok) {
+          memoryWarning = corrRes.error;
+        }
+      }
+
+      return NextResponse.json({
+        ok: true,
+        order,
+        dueAfter,
+        memoryWarning,
+      });
     }
 
+    // Edit order items / discount / deliverOn (server-side catalog pricing only)
     const updated = await updateDraftOrder({
+      shopId,
       orderId,
-      items: nextItems,
-      total: nextTotal,
+      items: parsed.data.items,
+      discount: parsed.data.discount,
       deliverOn: parsed.data.deliverOn,
+      actorId: auth.session.ownerId,
     });
 
-    // If order was already confirmed/delivered, correct stale Geniffy memory
+    if (!updated) {
+      return NextResponse.json({ error: "Order could not be updated." }, { status: 400 });
+    }
+
     let memoryWarning: string | undefined;
-    if (existing.status !== "draft" && updated) {
-      const { due } = await getCustomerDue(customer.id);
-      const itemsText = nextItems.map((i) => `${i.qty} ${i.unit} ${i.name}`).join(" + ");
-      const corrRes = await correct(customer.shop_id, customer.id, {
+    if (existing.status !== "draft") {
+      const { due } = await getCustomerDue(customer.id, shopId);
+      const itemsText = updated.items.map((i) => `${i.qty} ${i.unit} ${i.name}`).join(" + ");
+      const corrRes = await correct(shopId, customer.id, {
         kind: "order",
         date: todayISO,
-        text: `order #${orderId} updated to ${itemsText} (₹${nextTotal}); current total due is ₹${due}.`,
+        text: `order #${orderId} updated to ${itemsText} (₹${updated.total}); current total due is ₹${due}.`,
       });
       if (!corrRes.ok) {
         memoryWarning = corrRes.error;

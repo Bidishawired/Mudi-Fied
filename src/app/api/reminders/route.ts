@@ -1,7 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import { requireOwnerSession } from "@/lib/auth";
 import { getTodayIST } from "@/lib/date";
-import { getCustomerById, getCustomerDue, getTodayCollections } from "@/lib/db";
+import {
+  getCustomerById,
+  getCustomerDue,
+  getCustomerLastPayment,
+  getTodayCollections,
+} from "@/lib/db";
 import { buildReminderDraft } from "@/lib/llm";
 
 const ReminderSchema = z.object({
@@ -10,6 +16,11 @@ const ReminderSchema = z.object({
 });
 
 export async function POST(req: NextRequest) {
+  const auth = await requireOwnerSession(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error }, { status: auth.status });
+  }
+
   try {
     const body = await req.json();
     const parsed = ReminderSchema.safeParse(body);
@@ -20,13 +31,18 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const customer = await getCustomerById(parsed.data.customerId);
+    const shopId = auth.session.shopId;
+    const customer = await getCustomerById(parsed.data.customerId, shopId);
     if (!customer) {
-      return NextResponse.json({ error: "Customer not found." }, { status: 404 });
+      return NextResponse.json({ error: "Customer not found in your shop." }, { status: 404 });
     }
 
-    const { due } = await getCustomerDue(customer.id);
-    const collections = await getTodayCollections(customer.shop_id, getTodayIST());
+    const [{ due }, collections, lastPayment] = await Promise.all([
+      getCustomerDue(customer.id, shopId),
+      getTodayCollections(shopId, getTodayIST()),
+      getCustomerLastPayment(customer.id),
+    ]);
+
     const entry = collections.find((c) => c.customer_id === customer.id);
     const language = parsed.data.language ?? customer.language;
 
@@ -35,6 +51,7 @@ export async function POST(req: NextRequest) {
       due,
       language,
       openPromises: entry?.open_promises ?? [],
+      lastPayment,
     });
 
     return NextResponse.json({
@@ -43,6 +60,7 @@ export async function POST(req: NextRequest) {
       customerName: customer.name,
       due,
       language,
+      lastPayment,
       draft,
     });
   } catch (err) {

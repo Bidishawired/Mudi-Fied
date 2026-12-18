@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import { requireOwnerSession } from "@/lib/auth";
 import { getTodayIST } from "@/lib/date";
 import {
   appendChatMessage,
@@ -10,13 +11,17 @@ import {
 } from "@/lib/db";
 
 const ScaleSchema = z.object({
-  shopId: z.number().int().positive().default(1),
   customer: z.union([z.number().int().positive(), z.string().trim().min(1)]),
   item: z.string().trim().min(1),
   kg: z.number().positive("Weight (kg) must be greater than 0.").max(500),
 });
 
 export async function POST(req: NextRequest) {
+  const auth = await requireOwnerSession(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error }, { status: auth.status });
+  }
+
   try {
     const body = await req.json();
     const parsed = ScaleSchema.safeParse(body);
@@ -27,23 +32,24 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const { shopId, customer: customerRef, item, kg } = parsed.data;
+    const shopId = auth.session.shopId;
+    const { customer: customerRef, item, kg } = parsed.data;
     let customer =
-      typeof customerRef === "number" ? await getCustomerById(customerRef) : undefined;
+      typeof customerRef === "number" ? await getCustomerById(customerRef, shopId) : undefined;
 
     if (!customer && typeof customerRef === "string") {
       const asNum = Number(customerRef);
       if (Number.isInteger(asNum) && asNum > 0) {
-        customer = await getCustomerById(asNum);
+        customer = await getCustomerById(asNum, shopId);
       } else {
         const lower = customerRef.toLowerCase();
         customer = (await listCustomers(shopId)).find((c) => c.name.toLowerCase() === lower);
       }
     }
 
-    if (!customer || customer.shop_id !== shopId) {
+    if (!customer) {
       return NextResponse.json(
-        { error: `Customer "${customerRef}" not found in shop ${shopId}.` },
+        { error: `Customer "${customerRef}" not found in your shop.` },
         { status: 404 }
       );
     }

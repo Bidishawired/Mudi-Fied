@@ -1,12 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import { requireOwnerSession } from "@/lib/auth";
 import { formatShortDateIST, getTodayIST } from "@/lib/date";
 import {
   confirmOrderInDb,
   getCustomerById,
   getLatestCustomerMessage,
   getOrderById,
-  priceItemsFromCatalog,
 } from "@/lib/db";
 import { remember } from "@/lib/memory";
 
@@ -14,15 +14,14 @@ const ConfirmOrderSchema = z.object({
   items: z
     .array(
       z.object({
-        name: z.string().min(1),
+        catalogItemId: z.number().int().positive().nullable().optional(),
+        name: z.string().trim().min(1),
         qty: z.number().positive(),
-        unit: z.string().min(1),
-        unitPrice: z.number().nonnegative().nullable().optional(),
-        lineTotal: z.number().nonnegative().nullable().optional(),
+        unit: z.string().trim().min(1),
       })
     )
     .optional(),
-  total: z.number().nonnegative().optional(),
+  discount: z.number().nonnegative().optional(),
   deliverOn: z.string().trim().min(4).optional().nullable(),
   paidAmount: z.number().nonnegative().default(0),
   paymentPromise: z
@@ -39,6 +38,11 @@ export async function POST(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireOwnerSession(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error }, { status: auth.status });
+  }
+
   try {
     const { id } = await context.params;
     const orderId = Number(id);
@@ -46,14 +50,15 @@ export async function POST(
       return NextResponse.json({ error: "Invalid order ID." }, { status: 400 });
     }
 
-    const existing = await getOrderById(orderId);
+    const shopId = auth.session.shopId;
+    const existing = await getOrderById(orderId, shopId);
     if (!existing) {
-      return NextResponse.json({ error: "Order not found." }, { status: 404 });
+      return NextResponse.json({ error: "Order not found in your shop." }, { status: 404 });
     }
 
-    const customer = await getCustomerById(existing.customer_id);
+    const customer = await getCustomerById(existing.customer_id, shopId);
     if (!customer) {
-      return NextResponse.json({ error: "Customer not found." }, { status: 404 });
+      return NextResponse.json({ error: "Customer not found in your shop." }, { status: 404 });
     }
 
     const body = await req.json();
@@ -66,24 +71,15 @@ export async function POST(
     }
 
     const input = parsed.data;
-    let finalItems = existing.items;
-    let finalTotal = existing.total;
-
-    if (input.items) {
-      const repriced = await priceItemsFromCatalog(customer.shop_id, input.items);
-      finalItems = repriced.items;
-      finalTotal = input.total !== undefined ? input.total : repriced.total;
-    } else if (input.total !== undefined) {
-      finalTotal = input.total;
-    }
-
     const { order, paidAmount, dueAfter } = await confirmOrderInDb({
+      shopId,
       orderId,
-      items: finalItems,
-      total: finalTotal,
+      items: input.items,
+      discount: input.discount,
       deliverOn: input.deliverOn ?? existing.deliver_on ?? getTodayIST(),
       paidAmount: input.paidAmount,
       paymentPromise: input.paymentPromise ?? null,
+      actorId: auth.session.ownerId,
     });
 
     // AFTER owner confirmation: remember customer's message + dated factual outcome
@@ -94,19 +90,20 @@ export async function POST(
     const msgSnippet = customerMsg ? ` Customer said: "${customerMsg}".` : "";
     const orderOutcome =
       paidAmount > 0
-        ? `ordered ${itemsText}, paid ₹${paidAmount} of ₹${order.total}, owes ₹${dueAfter} total.${msgSnippet}`
-        : `ordered ${itemsText} (₹${order.total}), paid ₹0, owes ₹${dueAfter} total.${msgSnippet}`;
+        ? `order #${order.id}: ordered ${itemsText}, paid ₹${paidAmount} of ₹${order.total}, owes ₹${dueAfter} total.${msgSnippet}`
+        : `order #${order.id}: ordered ${itemsText} (₹${order.total}), paid ₹0, owes ₹${dueAfter} total.${msgSnippet}`;
 
-    const memoryRes = await remember(customer.shop_id, customer.id, orderOutcome, {
+    const memoryRes = await remember(shopId, customer.id, orderOutcome, {
       date: todayISO,
       title: `${dateLabel} order #${order.id}`,
       kind: "order",
+      externalId: `shop-${shopId}-order-${order.id}`,
     });
 
     let promiseMemoryWarning: string | undefined;
     if (input.paymentPromise && input.paymentPromise.dueDate && input.paymentPromise.note) {
       const promiseRes = await remember(
-        customer.shop_id,
+        shopId,
         customer.id,
         `promised to pay by ${input.paymentPromise.dueDate}: ${input.paymentPromise.note}`,
         {

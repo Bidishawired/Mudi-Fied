@@ -1,19 +1,28 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import { requireOwnerSession } from "@/lib/auth";
+import { getCustomerById } from "@/lib/db";
 import { forget, recall } from "@/lib/memory";
 
 export async function GET(req: NextRequest) {
-  const shopId = Number(req.nextUrl.searchParams.get("shopId") ?? "1");
+  const auth = await requireOwnerSession(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error }, { status: auth.status });
+  }
+
+  const shopId = auth.session.shopId;
   const customerId = Number(req.nextUrl.searchParams.get("customerId"));
   const cue =
     req.nextUrl.searchParams.get("cue") ??
     "Usual items, preferences, dues, and payment or delivery promises";
 
-  if (!Number.isInteger(shopId) || shopId <= 0 || !Number.isInteger(customerId) || customerId <= 0) {
-    return NextResponse.json(
-      { error: "Valid shopId and customerId are required." },
-      { status: 400 }
-    );
+  if (!Number.isInteger(customerId) || customerId <= 0) {
+    return NextResponse.json({ error: "Valid customerId is required." }, { status: 400 });
+  }
+
+  const customer = await getCustomerById(customerId, shopId);
+  if (!customer) {
+    return NextResponse.json({ error: "Customer not found in your shop." }, { status: 404 });
   }
 
   const result = await recall(shopId, customerId, cue, { includeContext: true });
@@ -21,13 +30,18 @@ export async function GET(req: NextRequest) {
 }
 
 const ForgetSchema = z.object({
-  shopId: z.number().int().positive().default(1),
   customerId: z.number().int().positive().optional(),
+  memoryId: z.number().int().positive().optional(),
 });
 
 export async function DELETE(req: NextRequest) {
+  const auth = await requireOwnerSession(req);
+  if (!auth.ok) {
+    return NextResponse.json({ error: auth.error }, { status: auth.status });
+  }
+
   try {
-    const body = await req.json();
+    const body = await req.json().catch(() => ({}));
     const parsed = ForgetSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(
@@ -36,7 +50,24 @@ export async function DELETE(req: NextRequest) {
       );
     }
 
-    const result = await forget(parsed.data.shopId, parsed.data.customerId);
+    const shopId = auth.session.shopId;
+    const { customerId, memoryId } = parsed.data;
+
+    if (customerId !== undefined) {
+      const customer = await getCustomerById(customerId, shopId);
+      if (!customer) {
+        return NextResponse.json({ error: "Customer not found in your shop." }, { status: 404 });
+      }
+    }
+
+    if (memoryId !== undefined && customerId === undefined) {
+      return NextResponse.json(
+        { error: "customerId is required when deleting a specific memory." },
+        { status: 400 }
+      );
+    }
+
+    const result = await forget(shopId, customerId, memoryId);
     return NextResponse.json(result, { status: result.ok ? 200 : 502 });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Failed to erase memory.";

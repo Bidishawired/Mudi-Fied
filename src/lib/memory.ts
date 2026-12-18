@@ -351,16 +351,6 @@ export async function correct(
       }
     }
 
-    if (!targetMemoryId) {
-      const page = await mem.memories.list({ limit: 50 });
-      const dueMatch = page.memories.find((m) =>
-        /owes|due|pending|balance|₹/i.test(m.text)
-      );
-      if (dueMatch) {
-        targetMemoryId = dueMatch.id;
-      }
-    }
-
     if (targetMemoryId) {
       const result = await mem.memories.correct(targetMemoryId, formattedText);
       if (matchedRefId) {
@@ -449,16 +439,38 @@ export async function correct(
 }
 
 /**
- * Permanently erases a single customer space (`shop_<shopId>_cust_<customerId>`) or every
- * customer space belonging to `shop_<shopId>`.
+ * Permanently erases a specific memory (`memoryId`), a single customer space (`shop_<shopId>_cust_<customerId>`),
+ * or every customer space belonging to `shop_<shopId>`.
  */
 export async function forget(
   shopId: number | string,
-  customerId?: number | string
+  customerId?: number | string,
+  memoryId?: number
 ): Promise<ForgetResult> {
   const client = getGeniffyClient();
 
   try {
+    if (
+      customerId !== undefined &&
+      customerId !== null &&
+      customerId !== "" &&
+      memoryId !== undefined
+    ) {
+      const mem = space_for(shopId, customerId);
+      try {
+        await mem.memories.delete(memoryId);
+      } catch (err) {
+        if (!(err instanceof NotFoundError)) {
+          throw err;
+        }
+      }
+      return {
+        ok: true,
+        erasedSpaces: [`${formatSpaceName(shopId, customerId)}#memory:${memoryId}`],
+        requestId: globalForGeniffy.__lastGeniffyRequestId,
+      };
+    }
+
     if (customerId !== undefined && customerId !== null && customerId !== "") {
       const spaceId = formatSpaceName(shopId, customerId);
       try {

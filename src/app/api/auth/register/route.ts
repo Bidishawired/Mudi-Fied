@@ -1,0 +1,71 @@
+import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
+import { createAuthSession, hashPassword, setSessionCookie } from "@/lib/auth";
+import { createOwnerWithShop } from "@/lib/db";
+import { checkRateLimit, getClientIp } from "@/lib/rate-limit";
+
+const RegisterSchema = z.object({
+  name: z.string().trim().min(2, "Name must be at least 2 characters.").max(80),
+  email: z.string().trim().email("Enter a valid email address.").max(120),
+  password: z.string().min(8, "Password must be at least 8 characters.").max(128),
+  shopName: z.string().trim().min(2, "Shop name must be at least 2 characters.").max(100),
+  phone: z.string().trim().max(30).optional().default(""),
+  address: z.string().trim().max(200).optional().default(""),
+});
+
+export async function POST(req: NextRequest) {
+  const rl = checkRateLimit({
+    key: `auth_register:${getClientIp(req)}`,
+    limit: 15,
+    windowMs: 60_000,
+  });
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { error: "Too many registration attempts. Please wait a minute and try again." },
+      { status: 429, headers: { "Retry-After": String(rl.retryAfterSec) } }
+    );
+  }
+
+  try {
+    const body = await req.json();
+    const parsed = RegisterSchema.safeParse(body);
+    if (!parsed.success) {
+      return NextResponse.json(
+        { error: parsed.error.issues[0]?.message || "Invalid registration details." },
+        { status: 400 }
+      );
+    }
+
+    const passwordHash = hashPassword(parsed.data.password);
+    const { owner, shop } = await createOwnerWithShop({
+      name: parsed.data.name,
+      email: parsed.data.email,
+      passwordHash,
+      shopName: parsed.data.shopName,
+      phone: parsed.data.phone,
+      address: parsed.data.address,
+    });
+
+    const session = await createAuthSession({
+      role: "owner",
+      shopId: shop.id,
+      ownerId: owner.id,
+    });
+
+    const res = NextResponse.json(
+      {
+        ok: true,
+        role: "owner",
+        owner,
+        shop,
+      },
+      { status: 201 }
+    );
+    setSessionCookie(res, session.cookieValue, session.expiresAt);
+    return res;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Could not complete registration.";
+    const status = /already exists/i.test(msg) ? 409 : 400;
+    return NextResponse.json({ error: msg }, { status });
+  }
+}

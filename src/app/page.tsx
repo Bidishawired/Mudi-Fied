@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   ArrowRight,
@@ -65,33 +65,55 @@ export default function CustomerStorefrontPage() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const mounted = useIsMounted();
 
-  useEffect(() => {
-    let active = true;
+  const loadCatalog = useCallback(async () => {
     const params = new URLSearchParams(window.location.search);
     const requestedShopId = Number(params.get("shopId"));
     const targetShopId =
       Number.isInteger(requestedShopId) && requestedShopId > 0 ? requestedShopId : 1;
-    (async () => {
-      try {
-        const res = await fetch(`/api/catalog?shopId=${targetShopId}`);
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || "Could not load catalog.");
-        if (active) {
-          setCatalog(data.catalog || []);
-          setShop(data.shop || null);
+
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const res = await fetch(`/api/catalog?shopId=${targetShopId}`, { cache: "no-store" });
+        const raw = await res.text();
+        if (!raw.trim()) {
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 450));
+            continue;
+          }
+          throw new Error("Catalog service returned an empty response. Please click Retry.");
         }
-      } catch (err) {
-        if (active) {
-          setError(err instanceof Error ? err.message : "Failed to load products.");
+
+        let data: { error?: string; catalog?: CatalogItem[]; shop?: PublicShop | null };
+        try {
+          data = JSON.parse(raw);
+        } catch {
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 450));
+            continue;
+          }
+          throw new Error("Catalog service is restarting. Please click Retry.");
         }
-      } finally {
-        if (active) setLoading(false);
+
+        if (!res.ok) {
+          throw new Error(data.error || "Could not load catalog.");
+        }
+        setError(null);
+        setCatalog(data.catalog || []);
+        setShop(data.shop || null);
+        return;
       }
-    })();
-    return () => {
-      active = false;
-    };
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load products.");
+    } finally {
+      setLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    queueMicrotask(() => {
+      void loadCatalog();
+    });
+  }, [loadCatalog]);
 
   const filteredProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -383,8 +405,19 @@ export default function CustomerStorefrontPage() {
           </div>
 
           {error && (
-            <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
-              {error}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+              <span>{error}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setLoading(true);
+                  setError(null);
+                  void loadCatalog();
+                }}
+                className="rounded-full bg-[#8F251F] px-3.5 py-1 text-xs font-semibold text-white hover:bg-[#741C17]"
+              >
+                Retry
+              </button>
             </div>
           )}
 

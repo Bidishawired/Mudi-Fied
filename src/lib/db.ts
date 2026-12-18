@@ -379,13 +379,17 @@ export function getDbPath(): string {
 }
 
 function getDbConfigKey(): string {
+  const isVercelProd = process.env.VERCEL === "1" || Boolean(process.env.VERCEL_ENV);
   const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
   const explicitLocal = process.env.KHATA_DB_PATH?.trim();
-  if (explicitLocal) {
+  if (!isVercelProd && explicitLocal) {
     return `local:${explicitLocal}`;
   }
   if (tursoUrl) {
     return `turso:${tursoUrl}`;
+  }
+  if (isVercelProd) {
+    return "turso:unconfigured";
   }
   return `local:${getDbPath()}`;
 }
@@ -550,20 +554,22 @@ async function getDriver(): Promise<DbDriver> {
     return globalForDb.__khataDriver;
   }
 
+  const isVercelProd = process.env.VERCEL === "1" || Boolean(process.env.VERCEL_ENV);
   const explicitLocal = process.env.KHATA_DB_PATH?.trim();
   const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
   const tursoToken = process.env.TURSO_AUTH_TOKEN?.trim();
 
   let driver: DbDriver;
-  if (!explicitLocal && tursoUrl) {
-    driver = createTursoDriver(tursoUrl, tursoToken);
-  } else {
-    const isVercelProd = process.env.VERCEL === "1" || Boolean(process.env.VERCEL_ENV);
-    if (!explicitLocal && isVercelProd) {
+  if (isVercelProd) {
+    if (!tursoUrl) {
       throw new Error(
         "TURSO_DATABASE_URL and TURSO_AUTH_TOKEN are required in Vercel deployments."
       );
     }
+    driver = createTursoDriver(tursoUrl, tursoToken);
+  } else if (!explicitLocal && tursoUrl) {
+    driver = createTursoDriver(tursoUrl, tursoToken);
+  } else {
     driver = await createLocalSqliteDriver(getDbPath());
   }
 

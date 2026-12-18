@@ -927,3 +927,81 @@ test("8. Security: one-time owner bootstrap lock, reuse blocking, concurrency ra
     }
   }
 });
+
+test("9. Fresh empty database initialization, repeatable migrations 001-005 & Turso production guards", async () => {
+  const { ensureSchema, getDb } = await import("../src/lib/db");
+  const catalogRoute = await import("../src/app/api/catalog/route");
+
+  const prevDbPath = process.env.KHATA_DB_PATH;
+  const prevVercel = process.env.VERCEL;
+  const prevTursoUrl = process.env.TURSO_DATABASE_URL;
+  const prevTursoToken = process.env.TURSO_AUTH_TOKEN;
+
+  const emptyDbPath = path.join(tempDir, "fresh-empty-prod-sim.db");
+  try {
+    delete process.env.VERCEL;
+    delete process.env.TURSO_DATABASE_URL;
+    delete process.env.TURSO_AUTH_TOKEN;
+    process.env.KHATA_DB_PATH = emptyDbPath;
+
+    // 1. Fresh empty DB initialization runs all 5 migrations cleanly
+    const firstInit = await ensureSchema();
+    assert.deepEqual(firstInit.appliedMigrations, [
+      "001_initial_khata_schema",
+      "002_auth_shops_and_audit",
+      "003_inventory_idempotency_and_indexes",
+      "004_shop_location",
+      "005_owner_bootstrap_lock",
+    ]);
+
+    // 2. Re-running migrations is safe and repeatable (0 new migrations)
+    const secondInit = await ensureSchema();
+    assert.deepEqual(secondInit.appliedMigrations, []);
+
+    // 3. No local records are copied; foreign-key integrity is clean
+    const db = await getDb();
+    assert.deepEqual(await db.queryAll("PRAGMA foreign_key_check"), []);
+    const counts = {
+      shops: (await db.queryOne<{ c: number }>("SELECT COUNT(*) AS c FROM shops"))?.c ?? -1,
+      owners: (await db.queryOne<{ c: number }>("SELECT COUNT(*) AS c FROM owners"))?.c ?? -1,
+      customers: (await db.queryOne<{ c: number }>("SELECT COUNT(*) AS c FROM customers"))?.c ?? -1,
+      orders: (await db.queryOne<{ c: number }>("SELECT COUNT(*) AS c FROM orders"))?.c ?? -1,
+      payments: (await db.queryOne<{ c: number }>("SELECT COUNT(*) AS c FROM payments"))?.c ?? -1,
+      catalog: (await db.queryOne<{ c: number }>("SELECT COUNT(*) AS c FROM catalog_items"))?.c ?? -1,
+    };
+    assert.deepEqual(counts, {
+      shops: 1,
+      owners: 0,
+      customers: 0,
+      orders: 0,
+      payments: 0,
+      catalog: 0,
+    });
+
+    // 4. Empty storefront catalog route responds cleanly without crashing
+    const emptyCatalogRes = await catalogRoute.GET(
+      makeReq("http://localhost/api/catalog?shopId=1")
+    );
+    assert.equal(emptyCatalogRes.status, 200);
+    const emptyCatalogJson = await emptyCatalogRes.json();
+    assert.equal(emptyCatalogJson.catalog.length, 0);
+
+    // 5. Vercel production environment NEVER falls back to local SQLite even if KHATA_DB_PATH is set
+    process.env.VERCEL = "1";
+    delete process.env.TURSO_DATABASE_URL;
+    await assert.rejects(() => ensureSchema(), /TURSO_DATABASE_URL and TURSO_AUTH_TOKEN are required/);
+
+    // 6. Remote Turso URL without auth token fails fast
+    process.env.TURSO_DATABASE_URL = "libsql://test-empty-prod.turso.io";
+    delete process.env.TURSO_AUTH_TOKEN;
+    await assert.rejects(() => ensureSchema(), /TURSO_AUTH_TOKEN is required/);
+  } finally {
+    process.env.KHATA_DB_PATH = prevDbPath;
+    if (prevVercel !== undefined) process.env.VERCEL = prevVercel;
+    else delete process.env.VERCEL;
+    if (prevTursoUrl !== undefined) process.env.TURSO_DATABASE_URL = prevTursoUrl;
+    else delete process.env.TURSO_DATABASE_URL;
+    if (prevTursoToken !== undefined) process.env.TURSO_AUTH_TOKEN = prevTursoToken;
+    else delete process.env.TURSO_AUTH_TOKEN;
+  }
+});

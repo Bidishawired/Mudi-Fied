@@ -30,15 +30,20 @@ export async function GET(req: NextRequest) {
   }
 
   const { session } = auth;
+  const shopSummary = {
+    id: session.shopId,
+    name: session.shop?.name || "Mudi-Fied Shop",
+  };
+
   if (session.role === "customer") {
     if (!session.customerId) {
       return NextResponse.json({ error: "Customer session invalid." }, { status: 403 });
     }
     const self = await getCustomerById(session.customerId, session.shopId);
-    return NextResponse.json({ customers: self ? [self] : [] });
+    return NextResponse.json({ shop: shopSummary, customers: self ? [self] : [] });
   }
 
-  return NextResponse.json({ customers: await listCustomers(session.shopId) });
+  return NextResponse.json({ shop: shopSummary, customers: await listCustomers(session.shopId) });
 }
 
 export async function POST(req: NextRequest) {

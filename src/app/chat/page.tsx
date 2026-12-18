@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { OwnerShell } from "@/components/OwnerShell";
 import { ProductThumb } from "@/components/StoreIllustrations";
+import { formatChatHeaderIdentity } from "@/lib/ui-helpers";
 import { useIsMounted } from "@/lib/use-is-mounted";
 
 interface Customer {
@@ -71,6 +72,7 @@ function formatBubbleTime(createdAt: string): string {
 
 export default function ChatSimulatorPage() {
   const mounted = useIsMounted();
+  const [shopInfo, setShopInfo] = useState<{ id: number; name: string } | null>(null);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [selectedCustomerId, setSelectedCustomerId] = useState<number | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -90,11 +92,13 @@ export default function ChatSimulatorPage() {
       const res = await fetch("/api/customers");
       if (res.status === 401) {
         setNeedsAuth(true);
+        setShopInfo(null);
         return;
       }
       const data = await res.json();
       if (res.ok && Array.isArray(data.customers)) {
         setNeedsAuth(false);
+        setShopInfo(data.shop ?? null);
         setCustomers(data.customers);
         if (data.customers.length > 0) {
           setSelectedCustomerId((prev) => {
@@ -248,6 +252,10 @@ export default function ChatSimulatorPage() {
   }
 
   const activeCustomer = customers.find((c) => c.id === selectedCustomerId);
+  const headerIdentity = formatChatHeaderIdentity({
+    shop: shopInfo,
+    customer: activeCustomer,
+  });
   const summaryItems = latestDraft?.items ?? [];
   const summarySubtotal = summaryItems.reduce((sum, i) => sum + Number(i.lineTotal ?? 0), 0);
   const summaryTotal = latestDraft ? latestDraft.total : summarySubtotal;
@@ -280,17 +288,13 @@ export default function ChatSimulatorPage() {
 
             <div>
               <div className="flex items-center gap-2">
-                <span className="text-base font-bold text-[#292321]">Mudi-Fied</span>
+                <span className="text-base font-bold text-[#292321]">{headerIdentity.title}</span>
                 <span className="inline-flex items-center gap-1 rounded-full bg-[#E3F1E8] px-2 py-0.5 text-[11px] font-semibold text-[#2E5E42]">
                   <span className="h-1.5 w-1.5 rounded-full bg-[#47765A]" />
                   Online
                 </span>
               </div>
-              <div className="text-xs text-[#6E5F58]">
-                {activeCustomer
-                  ? `Chatting as ${activeCustomer.name} (${activeCustomer.phone}) · Space shop_1_cust_${activeCustomer.id}`
-                  : "WhatsApp Order Simulator"}
-              </div>
+              <div className="text-xs text-[#6E5F58]">{headerIdentity.subtitle}</div>
             </div>
           </div>
 

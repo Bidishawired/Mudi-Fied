@@ -588,3 +588,80 @@ test("6. Google Maps Shop Location: coordinate extraction, XSS guard, owner upda
   assert.match(links.embedUrl || "", /22\.5186%2C88\.3658/);
   assert.match(links.directionsUrl || "", /22\.5186%2C88\.3658/);
 });
+
+test("7. UI regressions: cancelled order badge priority & multi-shop chat header context", async () => {
+  const { formatChatHeaderIdentity, resolveOrderDisplayStatus } = await import(
+    "../src/lib/ui-helpers"
+  );
+  const ownerRoute = await import("../src/app/api/owner/route");
+  const customersRoute = await import("../src/app/api/customers/route");
+
+  // Bug 1: cancellation takes highest priority over draft, confirmed, or delivered
+  assert.equal(
+    resolveOrderDisplayStatus({ status: "draft", cancelled_at: "2026-12-18 15:00:00" }),
+    "cancelled"
+  );
+  assert.equal(
+    resolveOrderDisplayStatus({ status: "confirmed", cancelled_at: "2026-12-18 15:00:00" }),
+    "cancelled"
+  );
+  assert.equal(
+    resolveOrderDisplayStatus({ status: "delivered", cancelled_at: "2026-12-18 15:00:00" }),
+    "cancelled"
+  );
+  assert.equal(resolveOrderDisplayStatus({ status: "cancelled", cancelled_at: null }), "cancelled");
+  assert.equal(resolveOrderDisplayStatus({ status: "confirmed", cancelled_at: null }), "confirmed");
+  assert.equal(resolveOrderDisplayStatus({ status: "delivered", cancelled_at: null }), "delivered");
+  assert.equal(resolveOrderDisplayStatus({ status: "draft", cancelled_at: null }), "draft");
+
+  // Verify live owner dashboard API payload preserves cancelled_at & financial totals
+  const ownerRes = await ownerRoute.GET(
+    makeReq("http://localhost/api/owner", { cookie: owner1Cookie })
+  );
+  assert.equal(ownerRes.status, 200);
+  const ownerJson = await ownerRes.json();
+  const cancelledInFeed = ownerJson.allOrders.find(
+    (o: { cancelled_at?: string | null }) => Boolean(o.cancelled_at)
+  );
+  assert.ok(cancelledInFeed, "Expected cancelled order in owner allOrders feed");
+  assert.equal(resolveOrderDisplayStatus(cancelledInFeed), "cancelled");
+  assert.equal(ownerJson.stats.pendingDues, 0);
+
+  // Bug 2: Shop #2 owner & customer chat header derive shop identity from session, never hardcoded shop_1
+  const createShop2Cust = await customersRoute.POST(
+    makeReq("http://localhost/api/customers", {
+      method: "POST",
+      cookie: owner2Cookie,
+      body: { name: "Shop Two Buyer", phone: "+91 93333 44444", language: "bn" },
+    })
+  );
+  assert.equal(createShop2Cust.status, 201);
+  const shop2CustJson = await createShop2Cust.json();
+
+  const shop2CustomersRes = await customersRoute.GET(
+    makeReq("http://localhost/api/customers", { cookie: owner2Cookie })
+  );
+  assert.equal(shop2CustomersRes.status, 200);
+  const shop2Payload = await shop2CustomersRes.json();
+  assert.equal(shop2Payload.shop.id, shop2Id);
+  assert.equal(shop2Payload.shop.name, "Test Kirana Two");
+
+  const headerShop2 = formatChatHeaderIdentity({
+    shop: shop2Payload.shop,
+    customer: shop2CustJson.customer,
+  });
+  assert.equal(headerShop2.title, "Test Kirana Two");
+  assert.match(headerShop2.subtitle, /Shop Two Buyer/);
+  assert.match(headerShop2.subtitle, /Test Kirana Two/);
+  assert.doesNotMatch(headerShop2.subtitle, /shop_1/i);
+  assert.doesNotMatch(headerShop2.subtitle, /_cust_/i);
+
+  // Customer session for Shop #1 also resolves its own verified shop without exposing other shops
+  const cust1ListRes = await customersRoute.GET(
+    makeReq("http://localhost/api/customers", { cookie: customer1Cookie })
+  );
+  assert.equal(cust1ListRes.status, 200);
+  const cust1Payload = await cust1ListRes.json();
+  assert.equal(cust1Payload.shop.id, shop1Id);
+  assert.equal(cust1Payload.customers.length, 1);
+});

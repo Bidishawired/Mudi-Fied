@@ -31,6 +31,7 @@ import { OwnerShell } from "@/components/OwnerShell";
 import { SalesOverviewChart, type SalesPoint } from "@/components/SalesOverviewChart";
 import { ShopLocationPicker, type ShopLocationValue } from "@/components/ShopLocationPicker";
 import { ProductThumb } from "@/components/StoreIllustrations";
+import { resolveOrderDisplayStatus } from "@/lib/ui-helpers";
 import { useIsMounted } from "@/lib/use-is-mounted";
 
 type Language = "en" | "bn" | "hinglish";
@@ -52,8 +53,9 @@ interface OrderRecord {
   customer_due: number;
   total: number;
   discount?: number;
-  status: "draft" | "confirmed" | "delivered";
+  status: "draft" | "confirmed" | "delivered" | "cancelled";
   deliver_on: string | null;
+  cancelled_at?: string | null;
   created_at: string;
   items: OrderItem[];
 }
@@ -197,8 +199,16 @@ interface ReminderState {
   copied: boolean;
 }
 
-function statusPill(status: OrderRecord["status"]) {
-  if (status === "delivered") {
+function statusPill(order: Pick<OrderRecord, "status" | "cancelled_at">) {
+  const displayStatus = resolveOrderDisplayStatus(order);
+  if (displayStatus === "cancelled") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-stone-200 px-2.5 py-0.5 text-[11px] font-semibold text-stone-700">
+        Cancelled
+      </span>
+    );
+  }
+  if (displayStatus === "delivered") {
     return (
       <span className="inline-flex items-center gap-1 rounded-full bg-[#E3F1E8] px-2.5 py-0.5 text-[11px] font-semibold text-[#2E5E42]">
         <CheckCircle2 className="h-3 w-3" />
@@ -206,7 +216,7 @@ function statusPill(status: OrderRecord["status"]) {
       </span>
     );
   }
-  if (status === "confirmed") {
+  if (displayStatus === "confirmed") {
     return (
       <span className="inline-flex items-center gap-1 rounded-full bg-[#FDEBD3] px-2.5 py-0.5 text-[11px] font-semibold text-[#9C5714]">
         Out for Delivery
@@ -1061,7 +1071,7 @@ export default function OwnerDashboardPage() {
 
                     <div className="flex shrink-0 items-center gap-2.5">
                       <span className="text-sm font-bold text-[#8F251F]">₹{ord.total}</span>
-                      {statusPill(ord.status)}
+                      {statusPill(ord)}
                     </div>
                   </div>
                 ))}
